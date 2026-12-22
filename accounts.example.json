@@ -1,0 +1,25 @@
+[
+  {
+    "name": "gmail",
+    "user": "you@gmail.com",
+    "keychain_service": "mail_app-gmail",
+    "imap_host": "imap.gmail.com",
+    "imap_port": 993,
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": 465,
+    "smtp_mode": "ssl",
+    "from_name": "Your Name",
+    "_comment": "Mac: the password is read from the keychain (keychain_service). A host without one: drop keychain_service and give password_file, a path to a 600 file outside any repo that holds the password alone."
+  },
+  {
+    "name": "work",
+    "user": "you@example.org",
+    "keychain_service": "mail_app-work",
+    "smtp_host": "smtp.example.org",
+    "smtp_port": 25,
+    "smtp_mode": "starttls",
+    "login": "you",
+    "send_only": true,
+    "from_name": "Your Name"
+  }
+]

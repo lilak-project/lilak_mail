@@ -1,0 +1,238 @@
+"""Stage 4 checks: read marks, archive and trash go both ways; drafts. Fake server only.
+Run: python tests/test_state.py (or pytest)."""
+import atexit
+import datetime
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "backend")]
+TMP = Path(tempfile.mkdtemp())
+atexit.register(shutil.rmtree, TMP, True)
+os.environ["MAIL_DATA_DIR"] = str(TMP / "data")
+os.environ.pop("PORTAL_PORT", None)
+
+import lilak_portal_auth as auth               # noqa: E402
+from fastapi.testclient import TestClient      # noqa: E402
+from jose import jwt                           # noqa: E402
+
+import main                                    # noqa: E402
+import sync                                    # noqa: E402
+from fake_imap import FakeIMAP                 # noqa: E402
+
+ME = "me@gmail.test"
+NOW = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+INBOX = '"\\\\Inbox"'
+raw = lambda n: f"From: a{n}@ex.test\r\nTo: {ME}\r\nSubject: mail {n}\r\nMessage-ID: <s{n}@ex.test>\r\n\r\nbody {n}\r\n".encode()   # noqa: E731
+mk = lambda n: SimpleNamespace(uid=n, raw=raw(n), labels=[INBOX], flags=set(), date=NOW - datetime.timedelta(hours=n),   # noqa: E731
+                               msgid=900 + n, thrid=70 + n)
+ALL, BIN = "[Gmail]/All Mail", "[Gmail]/Trash"
+IMAP = FakeIMAP({ALL: {"flags": "\\All", "uidvalidity": 1, "msgs": [mk(n) for n in range(1, 7)]},
+                 BIN: {"flags": "\\Trash", "uidvalidity": 2, "msgs": []}})
+threading.Thread(target=IMAP.serve_forever, daemon=True).start()
+ACCT = {"name": "gmail", "user": ME, "login": "tester", "password": "test-only", "imap_ssl": False,
+        "imap_host": "127.0.0.1", "imap_port": IMAP.server_address[1]}
+(TMP / "accounts.json").write_text(json.dumps([ACCT]))
+API = TestClient(main.app)
+token = lambda role, name: {"Authorization": "Bearer " + jwt.encode({"username": name, "role": role}, auth.SECRET_KEY, algorithm="HS256")}   # noqa: E731
+ADMIN = token("manager", "admin")
+
+
+def fetch():
+    with main._db() as db:
+        return sync.sync_account(db, ACCT)
+
+
+def box(name):
+    r = API.get("/api/threads", params={"box": name}, headers=ADMIN)
+    assert r.status_code == 200, r.text
+    return {t["subject"]: t for t in r.json()["threads"]}
+
+
+def ids(subject, where="all"):
+    t = box(where)[subject]
+    got = API.get("/api/thread", params={"account": t["account"], "thread": t["thread"], "box": where}, headers=ADMIN).json()
+    return [m["id"] for m in got["messages"]]
+
+
+def mark(action, subject, where="all", code=200):
+    r = API.post("/api/mark", json={"ids": ids(subject, where), "action": action}, headers=ADMIN)
+    assert r.status_code == code, (r.status_code, r.text)
+    return r
+
+
+def server(n, folder=ALL):
+    return next((m for m in IMAP.folders[folder]["msgs"] if m.raw == raw(n)), None)
+
+
+fetch()
+
+
+def test_what_changed_on_the_server_shows_here():
+    assert box("inbox")["mail 1"]["unread"] == 1
+    server(1).flags.add("\\Seen")                       # read on the phone
+    server(2).labels = []                                # archived there
+    IMAP.folders[ALL]["msgs"].remove(server(3))          # deleted there
+    fetch()
+    assert box("inbox")["mail 1"]["unread"] == 0
+    assert "mail 2" not in box("inbox") and "mail 2" in box("all")
+    assert "mail 3" not in box("all")
+    server(2).labels = [INBOX]                           # and back into the inbox
+    fetch()
+    assert "mail 2" in box("inbox")
+
+
+def test_reading_here_is_read_there():
+    IMAP.log.clear()
+    mark("read", "mail 4")
+    assert "\\Seen" in server(4).flags and box("all")["mail 4"]["unread"] == 0
+    mark("unread", "mail 4")
+    assert "\\Seen" not in server(4).flags and box("all")["mail 4"]["unread"] == 1
+    fetch()                                              # the fetch agrees, and still opens folders read-only
+    assert box("all")["mail 4"]["unread"] == 1
+    opened = [c for c, _ in IMAP.log if c in ("SELECT", "EXAMINE")]
+    assert opened.count("SELECT") == 2 and "EXAMINE" in opened, opened
+
+
+def test_a_star_is_gmails_star():
+    t = box("all")["mail 4"]
+    assert not t["star"]
+    at = {"account": t["account"], "thread": t["thread"]}
+    assert API.post("/api/mark", json={"thread": at, "action": "star"}, headers=ADMIN).json() == {"done": 1}
+    assert "\\Flagged" in server(4).flags and box("all")["mail 4"]["star"]
+    fetch()
+    assert box("all")["mail 4"]["star"]
+    API.post("/api/mark", json={"thread": at, "action": "unstar"}, headers=ADMIN)
+    assert "\\Flagged" not in server(4).flags and not box("all")["mail 4"]["star"]
+
+
+def test_archive_and_back():
+    mark("archive", "mail 5", "inbox")
+    assert server(5).labels == [] and "mail 5" not in box("inbox") and "mail 5" in box("all")
+    mark("inbox", "mail 5")
+    assert server(5).labels == [INBOX] and "mail 5" in box("inbox")
+
+
+def test_trash_is_a_move_and_comes_back():
+    n = len(IMAP.folders[ALL]["msgs"])
+    mark("trash", "mail 6")
+    assert server(6) is None and server(6, BIN) is not None, "지우지 않고 휴지통으로 옮긴다"
+    assert len(IMAP.folders[ALL]["msgs"]) == n - 1 and "mail 6" not in box("all")
+    fetch()
+    assert "mail 6" in box("trash")
+    assert all(c != "EXPUNGE" and "\\Deleted" not in a for c, a in IMAP.log), "영구 삭제는 하지 않는다"
+
+
+def test_when_the_server_says_no_nothing_changes_here():
+    IMAP.password = "changed"
+    try:
+        mark("read", "mail 4", code=502)
+    finally:
+        IMAP.password = "test-only"
+    assert box("all")["mail 4"]["unread"] == 1
+    assert API.post("/api/mark", json={"ids": [1], "action": "delete"}, headers=ADMIN).status_code == 400
+    assert API.post("/api/mark", json={"ids": ["x"], "action": "read"}, headers=ADMIN).status_code == 400
+    for who in (token("manager", "boss"), token("user", "admin"), {}):
+        assert API.post("/api/mark", json={"ids": [1], "action": "read"}, headers=who).status_code in (401, 403)
+
+
+def test_drafts_stay_until_sent_or_thrown_away():
+    d = {"from": ME, "to": "a@ex.test", "subject": "초안 제목", "text": "쓰던 글", "own": [], "keep": [], "secret": "x"}
+    did = API.put("/api/drafts/0", json=d, headers=ADMIN).json()["id"]
+    assert API.put(f"/api/drafts/{did}", json={**d, "text": "고친 글"}, headers=ADMIN).json() == {"id": did}
+    row = API.get("/api/drafts", headers=ADMIN).json()["drafts"]
+    assert [(x["id"], x["subject"], x["snippet"], x["who"]) for x in row] == [(did, "초안 제목", "고친 글", "admin")]
+    got = API.get(f"/api/drafts/{did}", headers=ADMIN).json()
+    assert got["text"] == "고친 글" and "secret" not in got, "양식에 없는 것은 저장하지 않는다"
+    for who in (token("manager", "boss"), {}):
+        assert API.get("/api/drafts", headers=who).status_code in (401, 403)
+        assert API.put("/api/drafts/0", json=d, headers=who).status_code in (401, 403)
+    assert API.delete(f"/api/drafts/{did}", headers=ADMIN).json() == {"deleted": True}
+    assert API.get(f"/api/drafts/{did}", headers=ADMIN).status_code == 404
+    assert API.put(f"/api/drafts/{did}", json=d, headers=ADMIN).status_code == 404
+    assert API.get("/api/drafts", headers=ADMIN).json() == {"drafts": []}
+
+
+def test_a_favourite_is_ours_alone():
+    t = box("all")["mail 4"]
+    at = {"account": t["account"], "thread": t["thread"]}
+    assert not t["fav"]
+    assert API.post("/api/fav", json={**at, "on": True}, headers=ADMIN).json() == {"fav": True}
+    fetch()
+    assert box("all")["mail 4"]["fav"] and "\\Flagged" not in server(4).flags     # nothing went to the server
+    API.post("/api/fav", json={**at, "on": False}, headers=ADMIN)
+    assert not box("all")["mail 4"]["fav"]
+    assert API.post("/api/fav", json={"on": True}, headers=ADMIN).status_code == 400
+    assert API.post("/api/fav", json={**at, "on": True}).status_code in (401, 403)
+
+
+def test_drafts_and_favourites_are_files_portal_sync_can_carry():
+    """One small file each under SHARED, no database there, nothing of them left in the mail DB."""
+    import sqlite3
+    did = API.put("/api/drafts/0", json={"from": ME, "to": "kim@ex.test", "subject": "s", "text": "t"}, headers=ADMIN).json()["id"]
+    other = API.put("/api/drafts/0", json={"from": ME, "to": "", "subject": "", "text": ""}, headers=ADMIN).json()["id"]
+    assert did != other and (main.SHARED / "drafts" / f"{did}.json").is_file()
+    assert not [f for f in main.SHARED.rglob("*") if f.suffix in (".db", ".sqlite")]
+    for bad in ("a.b", "A" * 3, "x" * 17, "..x"):              # an id is never a path
+        assert API.get(f"/api/drafts/{bad}", headers=ADMIN).status_code == 404
+    # a file half-merged by a sync is passed over, not an error
+    (main.SHARED / "drafts" / "broken.json").write_text("{not json")
+    assert {d["id"] for d in API.get("/api/drafts", headers=ADMIN).json()["drafts"]} == {did, other}
+    for x in (did, other):
+        API.delete(f"/api/drafts/{x}", headers=ADMIN)
+    (main.SHARED / "drafts" / "broken.json").unlink()
+    # a mail DB from before: its drafts and favourites move out once, and the tables go
+    t = box("all")["mail 4"]
+    db = sqlite3.connect(main.DATA / "mail.db")
+    db.executescript("CREATE TABLE draft(id INTEGER PRIMARY KEY, updated TEXT NOT NULL, who TEXT, data TEXT NOT NULL);"
+                     "CREATE TABLE fav(account TEXT NOT NULL, thread TEXT NOT NULL, PRIMARY KEY(account, thread));")
+    db.execute("INSERT INTO draft VALUES(7, '2026-01-01T00:00:00Z', 'admin', ?)", ('{"subject": "옛 글", "text": "x"}',))
+    db.execute("INSERT INTO fav VALUES(?, ?)", (t["account"], t["thread"]))
+    db.commit()
+    db.close()
+    main.move_out()
+    main.move_out()                                           # again: nothing to do, nothing lost
+    assert API.get("/api/drafts/7", headers=ADMIN).json()["subject"] == "옛 글" and box("all")["mail 4"]["fav"]
+    db = sqlite3.connect(main.DATA / "mail.db")
+    assert not db.execute("SELECT name FROM sqlite_master WHERE name IN ('draft','fav')").fetchall()
+    db.close()
+    API.delete("/api/drafts/7", headers=ADMIN)
+    API.post("/api/fav", json={"account": t["account"], "thread": t["thread"], "on": False}, headers=ADMIN)
+
+
+def test_a_locked_folder_is_left_alone():
+    """The mark file missing (the encrypted folder not opened): refused with the reason, and nothing is made."""
+    mark = TMP / "mark"
+    was, main.MARK, data = main.MARK, str(mark), main.DATA
+    main.DATA = TMP / "empty"                                  # what an unopened mount point looks like
+    try:
+        for call in (lambda: API.get("/api/me", headers=ADMIN), lambda: API.get("/api/threads", headers=ADMIN),
+                     lambda: API.put("/api/manager", json={"manager": "x"}, headers=ADMIN),
+                     lambda: API.put("/api/drafts/0", json={"text": "t"}, headers=ADMIN)):
+            got = call()
+            assert got.status_code == 503 and "잠겨" in got.json()["detail"]
+        main._audit("admin", "x")
+        try:
+            main.move_out()
+            raise AssertionError("opened a locked folder")
+        except main.HTTPException:
+            pass
+        assert not main.DATA.exists(), "nothing made in the locked place"
+        mark.write_text("")
+        main.DATA = data
+        assert API.get("/api/me", headers=ADMIN).status_code == 200
+    finally:
+        main.MARK, main.DATA = was, data
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name)

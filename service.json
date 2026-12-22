@@ -1,0 +1,30 @@
+{
+  "kind": "generic",
+  "mode": "managed",
+  "visibility": 3,
+  "start": {
+    "cmd": "sh /app/lilak_rack/mail/portal-serve.sh {port}",
+    "cwd": "/app/lilak_rack/mail",
+    "env": {}
+  },
+  "health": "/",
+  "entry": "/",
+  "url": null,
+  "token": null,
+  "identity": {
+    "accepts_portal_token": true,
+    "link_by": "email"
+  },
+  "capabilities": {
+    "multi_project": false,
+    "import_export": false
+  },
+  "icon": "mailbox",
+  "color": "#1e3a5f",
+  "label": "mail",
+  "labels": {
+    "ko": "메일"
+  },
+  "autostart": true,
+  "look": "rack"
+}

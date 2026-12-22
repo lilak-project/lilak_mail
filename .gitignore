@@ -1,0 +1,13 @@
+data/
+*.db
+*.db-wal
+*.db-shm
+accounts.json
+__pycache__/
+node_modules/
+dist/
+secrets*
+*.log
+shared/
+.port
+.pid

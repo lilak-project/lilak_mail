@@ -1,0 +1,50 @@
+/* mail — drawn in the rack frame (rack.css: .rl-bar, .rl-rail, .rl-pane, .rl-foot); only what a mail adds is here. */
+.ml-settings { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; background: var(--rk-panel); border-bottom: 2px solid var(--rk-edge); }
+.ml-set-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ml-row { cursor: pointer; }
+.ml-row:hover { background: var(--rk-hover); }
+.ml-row.on { background: var(--rk-hover); box-shadow: inset 4px 0 0 var(--rk-ink); }
+.ml-row.unread .rl-c { color: var(--rk-ink); font-weight: 600; }
+.ml-row .rl-c { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ml-count, .ml-snip, .ml-clip { font-style: normal; font-weight: 400; color: var(--rk-mute); }
+.ml-thread { padding: 10px 12px 24px; }
+.ml-subject { margin: 0 0 8px; font-size: 17px; color: var(--rk-ink); }
+.ml-msg { margin-bottom: 6px; background: var(--rk-panel); border: 1px solid var(--rk-edge); }
+.ml-msg-head { display: flex; justify-content: space-between; gap: 10px; width: 100%; min-height: 30px; padding: 4px 10px; border: 0; background: var(--rk-gut); color: var(--rk-text); font: inherit; text-align: left; cursor: pointer; }
+.ml-msg.open .ml-msg-head { border-bottom: 1px solid var(--rk-line); }
+.ml-msg.unread .ml-who { font-weight: 600; color: var(--rk-ink); }
+.ml-when { color: var(--rk-dim); white-space: nowrap; }
+.ml-meta { padding: 6px 10px; color: var(--rk-dim); font-size: var(--fs-tiny, 12px); line-height: 1.5; overflow-wrap: anywhere; border-bottom: 1px solid var(--rk-line); }
+.ml-meta b { display: inline-block; min-width: 3.5em; font-weight: 400; color: var(--rk-mute); }
+.ml-note { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 10px; background: var(--rk-tab); border-bottom: 1px solid var(--rk-line); }
+.ml-frame { display: block; width: 100%; height: 62vh; border: 0; background: #fff; resize: vertical; }
+.ml-text { margin: 0; padding: 10px 12px; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--rk-sans); font-size: 14px; line-height: 1.55; }
+.ml-files { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 10px; border-top: 1px solid var(--rk-line); }
+.ml-note .rl-hint { color: var(--rk-tab-t); }
+.ml-file i { font-style: normal; margin-left: 4px; }
+/* a narrow window: an open conversation takes the list's place */
+@media (max-width: 860px) {
+  .ml-list.has-open { display: none; }
+}
+
+/* writing a mail */
+.ml-acts { display: flex; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--rk-line); }
+.ml-write { display: flex; flex-direction: column; gap: 6px; height: 100%; box-sizing: border-box; padding: 10px 12px; }
+.ml-w-row { display: flex; align-items: center; gap: 8px; }
+.ml-w-row > span:first-child { flex: none; width: 5.5em; color: var(--rk-dim); font-size: var(--fs-tiny, 12px); }
+.ml-w-row > .rl-in, .ml-w-row > .rl-seg { flex: 1 1 auto; min-width: 0; }
+.ml-w-text { flex: 1 1 auto; min-height: 180px; padding: 8px 10px; resize: none; font-family: var(--rk-sans); font-size: 14px; line-height: 1.55; }
+.ml-write .ml-files { border-top: 0; padding: 0; }
+.ml-w-file { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border: 1px solid var(--rk-line); background: var(--rk-gut); }
+.ml-w-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 32px; }
+.ml-w-sure { color: var(--rk-ink); font-weight: 600; }
+.ml-acts-top { padding: 0 0 8px; border-bottom: 0; flex-wrap: wrap; align-items: center; }
+.ml-tag { display: inline-block; margin-right: 3px; padding: 0 5px; border: 1px solid var(--rk-line, currentColor); font-size: var(--fs-small); font-weight: 400; line-height: 1.5; }
+
+/* read / unread, in the number cell: a closed envelope is still to read */
+.ml-env { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; border: 0; background: none; padding: 0; cursor: pointer; color: var(--rk-dim); }
+.rl-c:has(> .ml-env) { padding: 0; }
+.ml-row.unread .ml-env { color: var(--rk-ink); }
+.ml-env.on, .ml-row.unread .ml-env.on { color: #e6a700; }
+/* dark: the mail's white page turned over (its pictures are turned back inside, App.jsx) */
+.ml-frame.dark { filter: invert(1) hue-rotate(180deg); }
