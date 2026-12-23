@@ -1,5 +1,6 @@
 /* mail — drawn in the rack frame (rack.css: .rl-bar, .rl-rail, .rl-pane, .rl-foot); only what a mail adds is here. */
 .ml-settings { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; background: var(--rk-panel); border-bottom: 2px solid var(--rk-edge); }
+.ml-accts { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--rk-line); }
 .ml-set-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .ml-row { cursor: pointer; }
 .ml-row:hover { background: var(--rk-hover); }

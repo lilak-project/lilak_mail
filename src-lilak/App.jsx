@@ -10,7 +10,7 @@ import './strings.js'
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { tr } from 'lilak-ui/i18n.jsx'
 import { Icon as KitIcon } from 'lilak-ui'
-import { RackTable, RackRow, RackTabs, RackBar, FootFind, useFindKey, RackMenu, RackRail, MenuRow, useRackMenu, useEditorPanes, usePaneSplit, RackPaneStrip, RackPaneTools, paneLayout, paneStyles, FULL, PORTAL_BASE, authHeaders, brandStyle, useColumnWidths } from 'racklist'
+import { RackTable, RackRow, RackTabs, RackBar, BarIcon, FootFind, useFindKey, RackMenu, RackRail, MenuRow, useRackMenu, useEditorPanes, usePaneSplit, RackPaneStrip, RackPaneTools, paneLayout, paneStyles, FULL, PORTAL_BASE, authHeaders, brandStyle, useColumnWidths } from 'racklist'
 import { useMenuGroups } from 'racklist/menu.jsx'
 import { useTabSpread } from 'racklist/panes.jsx'
 import { load as stored, save as store } from 'racklist/portal.js'
@@ -332,8 +332,78 @@ function Settings({ me, onClose, onSaved }) {
         <button type="button" className="rl-btn" onClick={onClose}>{tr('ml_close')}</button>
         <span className="rl-hint" role="status">{said}</span>
       </div>
+      <Accounts onSaved={onSaved} />
     </div>
   )
+}
+
+const GMAIL = { imap_host: 'imap.gmail.com', smtp_host: 'smtp.gmail.com', smtp_port: 465, smtp_mode: 'ssl' }
+const SMTP_ONLY = { imap_host: '', smtp_host: '', smtp_port: 25, smtp_mode: 'starttls' }
+const ACCT_FIELDS = [['user', 22], ['from_name', 14], ['login', 12], ['imap_host', 16], ['smtp_host', 16], ['smtp_port', 5]]
+
+/* The addresses this host logs in with. A password is typed in, never shown back: the row only says whether one is kept. */
+function Accounts({ onSaved }) {
+  const [rows, setRows] = useState(null)
+  const [said, setSaid] = useState({})
+  useEffect(() => { getJson('accounts').then((j) => setRows(j.accounts), () => setRows([])) }, [])
+  if (!rows) return null
+  const put = (i, v) => setRows((rs) => rs.map((r, k) => (k === i ? { ...r, ...v } : r)))
+  const add = (preset) => setRows((rs) => [...rs, { name: '', fresh: true, user: '', from_name: '', login: '', ...preset }])
+  const save = async (i) => {
+    const { name, fresh, keychain, has_password, sure, ...body } = rows[i]
+    setSaid((x) => ({ ...x, [i]: tr('ml_ac_saving') }))
+    try {
+      const got = await send(`accounts/${encodeURIComponent(name.trim())}`, 'PUT', body)
+      put(i, { ...got, password: '', fresh: false })
+      setSaid((x) => ({ ...x, [i]: got.login_test == null ? tr('ml_saved') : got.login_test === 'ok' ? tr('ml_ac_ok') : tr('ml_ac_bad', got.login_test) }))
+      onSaved()
+    } catch (e) { setSaid((x) => ({ ...x, [i]: tr('ml_failed', e.message) })) }
+  }
+  const cut = async (i) => {
+    try {
+      await api(`accounts/${encodeURIComponent(rows[i].name)}`, { method: 'DELETE' })
+      setRows((rs) => rs.filter((_, k) => k !== i)); setSaid({}); onSaved()
+    } catch (e) { put(i, { sure: false }); setSaid((x) => ({ ...x, [i]: tr('ml_failed', e.message) })) }
+  }
+  return (
+    <div className="ml-accts">
+      <b>{tr('ml_ac_title')}</b>
+      {rows.map((r, i) => (
+        <div key={i} className="ml-set-row">
+          <input className="rl-in" style={{ width: '8ch' }} value={r.name} disabled={!r.fresh} placeholder={tr('ml_ac_name')} aria-label={tr('ml_ac_name')}
+            onChange={(e) => put(i, { name: e.target.value })} spellCheck={false} autoComplete="off" />
+          {ACCT_FIELDS.map(([k, w]) => (
+            <input key={k} className="rl-in" style={{ width: `${w}ch` }} value={r[k] ?? ''} placeholder={tr(`ml_ac_${k}`)} aria-label={tr(`ml_ac_${k}`)} title={tr(`ml_ac_${k}`)}
+              onChange={(e) => put(i, { [k]: e.target.value })} spellCheck={false} autoComplete="off" />))}
+          {['ssl', 'starttls'].map((m) => (
+            <button key={m} type="button" className={`rl-btn${r.smtp_mode === m ? ' on' : ''}`} aria-pressed={r.smtp_mode === m} onClick={() => put(i, { smtp_mode: m })}>{m}</button>))}
+          {r.keychain
+            ? <span className="rl-hint">{tr('ml_ac_keychain')}</span>
+            : <input className="rl-in" style={{ width: '18ch' }} type="password" value={r.password || ''} autoComplete="new-password"
+                placeholder={tr(r.has_password ? 'ml_ac_pw_kept' : 'ml_ac_pw')} aria-label={tr('ml_ac_pw')} onChange={(e) => put(i, { password: e.target.value })} />}
+          <button type="button" className="rl-btn rl-go" onClick={() => save(i)}>{tr('ml_save')}</button>
+          {r.sure
+            ? <><button type="button" className="rl-btn rl-warn" onClick={() => cut(i)}>{tr('ml_ac_cut_yes')}</button>
+              <button type="button" className="rl-btn" onClick={() => put(i, { sure: false })}>{tr('ml_send_back2')}</button></>
+            : <button type="button" className="rl-btn" onClick={() => (r.fresh ? setRows((rs) => rs.filter((_, k) => k !== i)) : put(i, { sure: true }))}>{tr('ml_ac_cut')}</button>}
+          <span className="rl-hint" role="status">{r.sure ? tr('ml_ac_cut_what') : said[i]}</span>
+        </div>))}
+      <div className="ml-set-row">
+        <button type="button" className="rl-btn" onClick={() => add(GMAIL)}>{tr('ml_ac_add_gmail')}</button>
+        <button type="button" className="rl-btn" onClick={() => add(SMTP_ONLY)}>{tr('ml_ac_add_smtp')}</button>
+        <span className="rl-hint">{tr('ml_ac_hint')}</span>
+      </div>
+    </div>
+  )
+}
+
+/* A label's colour, or its nearest parent's (Inst/ku/x takes Inst/ku's): [background, text]. */
+function tagStyle(colors, g) {
+  for (let k = g; colors && k; k = k.includes('/') ? k.slice(0, k.lastIndexOf('/')) : '') {
+    const c = colors[k]
+    if (Array.isArray(c)) return { background: c[0], color: c[1], borderColor: c[0] }
+  }
+  return undefined
 }
 
 const COLS = [
@@ -472,7 +542,7 @@ export default function App() {
       <section className="rl-mod rl-mod-rail">
         <RackBar box={barBox} spread={spread} open={menu.open} tabCount={boxTabs.length}
           tools={panes.count > 0 && panes.hidden && <RackPaneTools panes={panes} />}
-          menu={<RackMenu m={menu} label={tr('rk_menu')} lit={!!addr && byAddr} beside={newBtn} />}
+          menu={<RackMenu m={menu} label={tr('rk_menu')} lit={!!addr && byAddr} beside={<BarIcon icon="plus" title={tr('ml_new')} onClick={() => write()} />} />}
           beforeReload={<button type="button" className="rl-reload" title={tr(busy ? 'ml_fetching' : 'ml_fetch')} disabled={busy} onClick={fetchNow}>
             <KitIcon name="download-simple" size={17} className="rl-ic" /></button>}
           last={me.admin && (
@@ -522,7 +592,7 @@ export default function App() {
                     who: <>{t.draft ? '' : nameOf(t.sender)}{t.count > 1 && <i className="ml-count"> {t.count}</i>}</>,
                     to: String(t.recipients || '').split(',').map(nameOf).join(', '),
                     kind: t.kind ? tr(`ml_kind_${t.kind}`) : '',
-                    tags: (t.tags || []).map((g) => <span key={g} className="ml-tag">{g}</span>),
+                    tags: (t.tags || []).map((g) => <span key={g} className="ml-tag" style={tagStyle(me.tagColors, g)}>{g}</span>),
                     subject: <>{t.by && <i className="ml-count">[{t.by}] </i>}{t.attach && <i className="ml-clip" aria-label={tr('ml_files')}>📎 </i>}<span className="ml-subj">{t.subject || tr('ml_no_subject')}</span><i className="ml-snip"> — {t.snippet}</i></>,
                     date: when(t.date),
                   }} />

@@ -233,6 +233,39 @@ def test_a_locked_folder_is_left_alone():
         main.MARK, main.DATA = was, data
 
 
+def test_tag_colours_come_from_a_file():
+    f = main.SHARED / "tag-colors.json"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text('{"a/b": ["#000", "#fff"]}')
+    assert API.get("/api/me", headers=ADMIN).json()["tagColors"] == {"a/b": ["#000", "#fff"]}
+    f.write_text("{half")                                      # a sync caught mid-write: no colours, no error
+    assert API.get("/api/me", headers=ADMIN).json()["tagColors"] == {}
+    f.unlink()
+
+
+def test_accounts_are_set_on_the_screen_and_a_password_never_comes_back():
+    was = main.ACCOUNTS.read_text()
+    try:
+        new = {"user": "x@work.test", "login": "x", "from_name": "X", "smtp_host": "127.0.0.1", "smtp_port": 1, "smtp_mode": "starttls"}
+        r = API.put("/api/accounts/second", json={**new, "password": "s3cret-pw"}, headers=ADMIN).json()
+        f = main.ACCOUNTS.parent / "secrets" / "second"
+        assert f.read_text() == "s3cret-pw\n" and f.stat().st_mode & 0o777 == 0o600
+        assert r["has_password"] and r["login_test"] not in (None, "ok")            # nothing listens on port 1: tried once, told
+        assert "s3cret" not in json.dumps(r) + API.get("/api/accounts", headers=ADMIN).text + (main.DATA / "audit.log").read_text()
+        saved = next(a for a in json.loads(main.ACCOUNTS.read_text()) if a["name"] == "second")
+        assert saved["send_only"] and "password" not in saved and main.ACCOUNTS.stat().st_mode & 0o777 == 0o600
+        assert API.put("/api/accounts/second", json=new, headers=ADMIN).json()["login_test"] is None   # no password: no login tried
+        assert f.read_text() == "s3cret-pw\n"                                       # and the kept one stays
+        for bad in ({**new, "smtp_host": "a b"}, {**new, "smtp_mode": "plain"}, {**new, "user": "nobody"}, {**new, "password": "a\nb"}):
+            assert API.put("/api/accounts/second", json=bad, headers=ADMIN).status_code == 400
+        assert API.put("/api/accounts/No..", json=new, headers=ADMIN).status_code == 400
+        assert API.delete("/api/accounts/second", headers=ADMIN).json() == {"removed": 0} and not f.exists()
+        assert "second" not in API.get("/api/accounts", headers=ADMIN).text
+        assert API.delete("/api/accounts/second", headers=ADMIN).status_code == 404
+    finally:
+        main.ACCOUNTS.write_text(was)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

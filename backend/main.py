@@ -163,13 +163,127 @@ def me_(me: dict = Depends(allowed)) -> dict:
                                  "ON m.account=f.account AND m.folder=f.name GROUP BY f.role"))
     return {"addresses": [a["user"].lower() for a in _accounts() if "@" in a.get("user", "")],
             "admin": _is(me, OWNER), "manager": _access().get("manager") or "",
-            "status": STATUS, "counts": counts}
+            "status": STATUS, "counts": counts, "tagColors": _tag_colors()}
 
 
 @app.post("/api/sync")
 def sync_now(_: dict = Depends(allowed)) -> dict:
     WAKE.set()
     return {"ok": True}
+
+
+ACCT_NAME = re.compile(r"[a-z0-9]{1,16}")
+HOST = re.compile(r"[A-Za-z0-9.-]{1,253}")
+
+
+def _has_password(a) -> bool:
+    if a.get("password_file"):
+        try:
+            return Path(a["password_file"]).expanduser().stat().st_size > 0
+        except OSError:
+            return False
+    return bool(a.get("keychain_service") or "password" in a)
+
+
+def _shown(a) -> dict:
+    """An account as the screen may see it: never the password, nor where it is kept."""
+    return {**{k: a[k] for k in ("name", "user", "login", "from_name", "smtp_host", "smtp_port", "smtp_mode", "imap_host", "imap_port")
+               if a.get(k) is not None}, "keychain": bool(a.get("keychain_service")), "has_password": _has_password(a)}
+
+
+def _try_login(a) -> str:
+    """One login to each server the account names; nothing fetched, nothing sent. Only ever on a save that
+    brought a password — a wrong one tried again and again locks an account."""
+    try:
+        if a.get("imap_host"):
+            sync.connect(a).logout()
+        if a.get("smtp_host"):
+            s = send._smtp(a)
+            s.login(a.get("login", a["user"]), sync._password(a))
+            s.quit()
+        return "ok"
+    except Exception as e:
+        return type(e).__name__
+
+
+@app.get("/api/accounts")
+def accounts_(_: dict = Depends(admin)) -> dict:
+    return {"accounts": [_shown(a) for a in _accounts()]}
+
+
+@app.put("/api/accounts/{name}")
+def set_account(name: str, body: dict = Body(...), me: dict = Depends(admin)) -> dict:
+    """Make or change one account. A password given here goes straight into a 600 file beside the
+    accounts file (inside the encrypted folder, where there is one) and is never read back out."""
+    if not ACCT_NAME.fullmatch(name):
+        raise HTTPException(400, "계정 이름은 영문 소문자와 숫자 16자까지입니다.")
+    text = lambda k: str(body.get(k) or "").strip()          # noqa: E731
+    user, login, shown, smtp, imap, mode = (text(k) for k in ("user", "login", "from_name", "smtp_host", "imap_host", "smtp_mode"))
+    if "@" not in user or len(user) > 254 or any(c.isspace() for c in user + login):
+        raise HTTPException(400, "주소와 로그인 아이디에는 빈칸을 쓸 수 없고, 주소에는 @가 있어야 합니다.")
+    if len(shown) > 80 or any(c in shown for c in "\r\n"):
+        raise HTTPException(400, "보내는 이름이 너무 깁니다.")
+    if not HOST.fullmatch(smtp) or (imap and not HOST.fullmatch(imap)) or mode not in ("ssl", "starttls"):
+        raise HTTPException(400, "서버 이름이나 암호화 방식이 맞지 않습니다.")
+    try:
+        port = int(body.get("smtp_port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if not 0 < port < 65536:
+        raise HTTPException(400, "포트 번호가 맞지 않습니다.")
+    password = str(body.get("password") or "")
+    accts = _accounts()
+    a = next((x for x in accts if x.get("name") == name), None)
+    if a is None:
+        a = {"name": name}
+        accts.append(a)
+    if password and a.get("keychain_service"):
+        raise HTTPException(400, "이 계정의 비밀번호는 이 컴퓨터의 키체인에 있습니다. 키체인에서 바꿉니다.")
+    if password and any(c in password for c in "\r\n"):
+        raise HTTPException(400, "비밀번호는 한 줄입니다.")
+    a.update(user=user, from_name=shown, smtp_host=smtp, smtp_port=port, smtp_mode=mode)
+    for k, v in (("login", login), ("imap_host", imap)):
+        if v:
+            a[k] = v
+        else:
+            a.pop(k, None)
+    a["send_only"] = not imap
+    if imap:
+        a.setdefault("imap_port", 993)
+    if password:
+        f = ACCOUNTS.parent / "secrets" / name
+        f.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = f.with_name(f".{name}.{secrets.token_hex(4)}")
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:
+            out.write(password + "\n")
+        os.replace(tmp, f)
+        a.pop("password", None)
+        a["password_file"] = str(f)
+    _put(ACCOUNTS, accts)
+    _audit(me.get("username") or "", f"account '{name}' saved" + (", password replaced" if password else ""))
+    return {**_shown(a), "login_test": _try_login(a) if password else None}
+
+
+@app.delete("/api/accounts/{name}")
+def drop_account(name: str, me: dict = Depends(admin)) -> dict:
+    """Cut an account off: its line, its password file and this host's copies of its mail go.
+    The mail itself stays on the mail server; naming the account again fetches it back."""
+    accts = _accounts()
+    a = next((x for x in accts if x.get("name") == name), None)
+    if a is None:
+        raise HTTPException(404, "그 계정이 없습니다.")
+    with _db() as db:
+        if db.execute("SELECT 1 FROM outbox WHERE account=? AND state IN ('queued', 'sending')", (name,)).fetchone():
+            raise HTTPException(409, "이 계정으로 보내는 중인 메일이 있습니다. 끝난 뒤에 끊습니다.")
+        _put(ACCOUNTS, [x for x in accts if x is not a])       # first: the fetch loop must not bring them back
+        gone = db.execute("DELETE FROM message WHERE account=?", (name,)).rowcount
+        db.execute("DELETE FROM folder WHERE account=?", (name,))
+        db.commit()
+    f = ACCOUNTS.parent / "secrets" / name
+    if a.get("password_file") == str(f):                       # only the file this screen made
+        f.unlink(missing_ok=True)
+    _audit(me.get("username") or "", f"account '{name}' cut off, {gone} copies removed")
+    return {"removed": gone}
 
 
 @app.put("/api/manager")
@@ -486,6 +600,16 @@ def _put(path, obj):
     with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
         json.dump(obj, f, ensure_ascii=False)
     os.replace(tmp, path)
+
+
+def _tag_colors() -> dict:
+    """{label: [background, text]} — Gmail keeps a label's colour out of IMAP, so it is kept here, by hand.
+    ponytail: a file edited by hand (one for both hosts, it travels with the drafts); a picker when asked for."""
+    try:
+        got = json.loads((SHARED / "tag-colors.json").read_text())
+        return got if isinstance(got, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def _records(kind):
