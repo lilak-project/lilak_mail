@@ -1,0 +1,25 @@
+[
+  {
+    "_comment": "A host without a keychain. Everything named here sits inside the encrypted mail folder (opened by hand after a reboot): this file, the two password files (600, the password alone on one line), the mail DB. Service env: MAIL_ACCOUNTS=/mail/open/accounts.json MAIL_DATA_DIR=/mail/open/data MAIL_UNLOCK_MARK=/mail/open/.unlocked",
+    "name": "gmail",
+    "user": "you@gmail.com",
+    "password_file": "/mail/open/secrets/gmail",
+    "imap_host": "imap.gmail.com",
+    "imap_port": 993,
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": 465,
+    "smtp_mode": "ssl",
+    "from_name": "Your Name"
+  },
+  {
+    "name": "work",
+    "user": "you@example.org",
+    "login": "you",
+    "password_file": "/mail/open/secrets/work",
+    "smtp_host": "smtp.example.org",
+    "smtp_port": 25,
+    "smtp_mode": "starttls",
+    "send_only": true,
+    "from_name": "Your Name"
+  }
+]

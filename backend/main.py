@@ -602,7 +602,7 @@ def drafts(_: dict = Depends(allowed)) -> dict:
     out = []
     for rec in _records("drafts"):
         d = rec.get("data") or {}
-        out.append({"id": rec.get("id"), "date": rec.get("updated") or "", "who": rec.get("who"), "by": d.get("by") or "", "to": d.get("to") or "",
+        out.append({"id": rec.get("id"), "date": rec.get("updatedAt") or rec.get("updated") or "", "who": rec.get("who"), "by": d.get("by") or "", "to": d.get("to") or "",
                     "subject": d.get("subject") or "", "snippet": " ".join(str(d.get("text") or "").split())[:160],
                     "attach": bool(d.get("own") or d.get("keep"))})
     return {"drafts": sorted(out, key=lambda x: x["date"], reverse=True)}
@@ -628,7 +628,8 @@ def save_draft(did: str, body: dict = Body(...), me: dict = Depends(allowed)) ->
             who = json.loads(_draft_file(did).read_text()).get("who")
         except (OSError, ValueError):
             raise HTTPException(404, "그 임시저장이 없습니다.") from None
-    _put(_draft_file(did), {"id": did, "updated": _now(), "who": who, "data": data})
+    # updatedAt is what portal sync reads when both hosts changed the same draft: the later one stays
+    _put(_draft_file(did), {"id": did, "updatedAt": _now(), "who": who, "data": data})
     return {"id": did}
 
 
@@ -647,7 +648,7 @@ def move_out():
         if "draft" in have:
             for i, updated, who, data in db.execute("SELECT id, updated, who, data FROM draft"):
                 if not _draft_file(str(i)).exists():
-                    _put(_draft_file(str(i)), {"id": str(i), "updated": updated, "who": who, "data": json.loads(data)})
+                    _put(_draft_file(str(i)), {"id": str(i), "updatedAt": updated, "who": who, "data": json.loads(data)})
         if "fav" in have:
             for a, t in db.execute("SELECT account, thread FROM fav"):
                 _put(_fav_file(a, t), {"account": a, "thread": t})

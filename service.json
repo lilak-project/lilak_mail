@@ -16,7 +16,8 @@
     "link_by": "email"
   },
   "capabilities": {
-    "multi_project": false,
+    "multi_project": true,
+    "single_project": true,
     "import_export": false
   },
   "icon": "mailbox",
@@ -26,5 +27,6 @@
     "ko": "메일"
   },
   "autostart": true,
-  "look": "rack"
+  "look": "rack",
+  "entry_project": "mail"
 }

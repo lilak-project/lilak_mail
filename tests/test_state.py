@@ -178,6 +178,8 @@ def test_drafts_and_favourites_are_files_portal_sync_can_carry():
     did = API.put("/api/drafts/0", json={"from": ME, "to": "kim@ex.test", "subject": "s", "text": "t"}, headers=ADMIN).json()["id"]
     other = API.put("/api/drafts/0", json={"from": ME, "to": "", "subject": "", "text": ""}, headers=ADMIN).json()["id"]
     assert did != other and (main.SHARED / "drafts" / f"{did}.json").is_file()
+    rec = json.loads((main.SHARED / "drafts" / f"{did}.json").read_text())
+    assert rec["updatedAt"] and API.get("/api/drafts", headers=ADMIN).json()["drafts"][0]["date"]     # what sync merges by
     assert not [f for f in main.SHARED.rglob("*") if f.suffix in (".db", ".sqlite")]
     for bad in ("a.b", "A" * 3, "x" * 17, "..x"):              # an id is never a path
         assert API.get(f"/api/drafts/{bad}", headers=ADMIN).status_code == 404
