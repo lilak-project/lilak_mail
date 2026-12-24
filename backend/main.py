@@ -12,6 +12,7 @@ in Sent. Logs carry counts and error names only.
 import base64
 import datetime
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -24,7 +25,8 @@ from pathlib import Path
 from email.utils import getaddresses
 from urllib.parse import quote
 
-from fastapi import Body, Depends, FastAPI, HTTPException
+from fastapi import Body, Depends, FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 from lilak_portal_auth import reach_info, reach_text, signed_in
 
@@ -65,10 +67,16 @@ def _now():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _accounts():
+def _accounts(strict=False):
+    """strict: for a save — a file that is there but does not read is an error, not "no accounts"
+    (written back as such, every other account's line would be gone)."""
     try:
         return json.loads(ACCOUNTS.read_text())
+    except FileNotFoundError:
+        return []
     except (OSError, ValueError):
+        if strict:
+            raise HTTPException(503, "계정 파일을 읽지 못했습니다. 잠시 뒤 다시 해 주세요.") from None
         return []
 
 
@@ -142,6 +150,16 @@ def _loop(ready=False):
         WAKE.clear()
 
 
+LOOP = []
+
+
+def _start_loop(ready):
+    """Once: at the start where there are accounts, else when the first one is named on the screen."""
+    if not LOOP:
+        LOOP.append(threading.Thread(target=_loop, args=(ready,), daemon=True))
+        LOOP[0].start()
+
+
 @asynccontextmanager
 async def lifespan(_app):
     ready = not locked()
@@ -149,7 +167,7 @@ async def lifespan(_app):
         move_out()
         resume()
     if MARK or _accounts():                   # a host with no accounts set up fetches nothing
-        threading.Thread(target=_loop, args=(ready,), daemon=True).start()
+        _start_loop(ready)
     yield
 
 
@@ -163,12 +181,72 @@ def me_(me: dict = Depends(allowed)) -> dict:
                                  "ON m.account=f.account AND m.folder=f.name GROUP BY f.role"))
     return {"addresses": [a["user"].lower() for a in _accounts() if "@" in a.get("user", "")],
             "admin": _is(me, OWNER), "manager": _access().get("manager") or "",
-            "status": STATUS, "counts": counts, "tagColors": _tag_colors()}
+            "status": STATUS, "counts": counts, "tagColors": _tag_colors(), "inbound": IN_KEY.is_file()}
 
 
 @app.post("/api/sync")
 def sync_now(_: dict = Depends(allowed)) -> dict:
     WAKE.set()
+    return {"ok": True}
+
+
+# ── mail handed to us straight ───────────────────────────────────────────────
+# Whoever receives mail for our own domain (a Cloudflare Email Worker: cloudflare/inbound-worker.js)
+# posts each one here whole. It is not a person, so it shows a key instead of a portal login; the
+# portal lets a bearer that is not its own through for the service to judge (proxy.machine_caller).
+# No key file: the door is shut. The key lives beside the accounts (inside the encrypted folder).
+IN_KEY = ACCOUNTS.parent / "inbound.key"
+IN_MAX = 26 << 20                             # Cloudflare takes 25 MiB at most
+ADDR = re.compile(r"[^\s<>@,;]{1,64}@[A-Za-z0-9.-]{1,253}")
+
+
+def _take(raw):
+    with _db() as db:
+        return sync.take(db, raw)
+
+
+@app.post("/api/inbound")
+async def inbound(request: Request) -> dict:
+    if locked():                              # 503: the sender's server keeps it and tries again
+        raise HTTPException(503, LOCKED_SAYS)
+    try:
+        key = IN_KEY.read_text().strip()
+    except OSError:
+        key = ""
+    if not key:
+        raise HTTPException(404, "직접 받기가 꺼져 있습니다.")
+    got = (request.headers.get("authorization") or "").removeprefix("Bearer ").strip()
+    if not hmac.compare_digest(got.encode(), key.encode()):
+        raise HTTPException(401, "열쇠가 맞지 않습니다.")
+    if int(request.headers.get("content-length") or 0) > IN_MAX:
+        raise HTTPException(413, "메일이 너무 큽니다.")
+    raw = await request.body()
+    if not raw.strip() or len(raw) > IN_MAX:
+        raise HTTPException(413 if raw.strip() else 400, "메일이 비었거나 너무 큽니다.")
+    rcpt = request.headers.get("x-rcpt") or ""            # who it was for, as the sending server named them
+    if ADDR.fullmatch(rcpt):
+        raw = f"Delivered-To: {rcpt}\r\n".encode() + raw
+    new = await run_in_threadpool(_take, raw)
+    _audit("inbound", f"taken {len(raw)} bytes, new={int(new)}")
+    return {"new": new}
+
+
+@app.post("/api/inbound-key")
+def new_inbound_key(me: dict = Depends(admin)) -> dict:
+    """Make the key anew and show it this once (it goes into the Worker's secret). The old one stops working."""
+    key = secrets.token_urlsafe(32)
+    tmp = IN_KEY.with_name(IN_KEY.name + ".tmp")
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(key)
+    os.replace(tmp, IN_KEY)
+    _audit(me.get("username") or "", "inbound key made anew")
+    return {"key": key}
+
+
+@app.delete("/api/inbound-key")
+def drop_inbound_key(me: dict = Depends(admin)) -> dict:
+    IN_KEY.unlink(missing_ok=True)
+    _audit(me.get("username") or "", "inbound shut")
     return {"ok": True}
 
 
@@ -188,7 +266,7 @@ def _has_password(a) -> bool:
 def _shown(a) -> dict:
     """An account as the screen may see it: never the password, nor where it is kept."""
     return {**{k: a[k] for k in ("name", "user", "login", "from_name", "smtp_host", "smtp_port", "smtp_mode", "imap_host", "imap_port")
-               if a.get(k) is not None}, "keychain": bool(a.get("keychain_service")), "has_password": _has_password(a)}
+               if a.get(k) is not None}, "keychain": bool(a.get("keychain_service")), "local": bool(a.get("local")), "has_password": _has_password(a)}
 
 
 def _try_login(a) -> str:
@@ -232,15 +310,22 @@ def set_account(name: str, body: dict = Body(...), me: dict = Depends(admin)) ->
     if not 0 < port < 65536:
         raise HTTPException(400, "포트 번호가 맞지 않습니다.")
     password = str(body.get("password") or "")
-    accts = _accounts()
+    accts = _accounts(strict=True)
     a = next((x for x in accts if x.get("name") == name), None)
     if a is None:
         a = {"name": name}
         accts.append(a)
     if password and a.get("keychain_service"):
         raise HTTPException(400, "이 계정의 비밀번호는 이 컴퓨터의 키체인에 있습니다. 키체인에서 바꿉니다.")
-    if password and any(c in password for c in "\r\n"):
-        raise HTTPException(400, "비밀번호는 한 줄입니다.")
+    if password != password.strip() or any(c in password for c in "\r\n"):
+        raise HTTPException(400, "비밀번호는 한 줄이고, 앞뒤에 빈칸이 없어야 합니다.")
+    # Where it logs in, or as whom, changed: the kept password was given for the old place and must not go to the new one.
+    moved = _has_password(a) and any((a.get(k) or "") != v for k, v in
+                                     (("user", user), ("login", login), ("smtp_host", smtp), ("imap_host", imap), ("smtp_port", port)))
+    if moved and a.get("keychain_service"):
+        raise HTTPException(400, "키체인을 쓰는 계정은 주소·아이디·서버를 여기서 바꿀 수 없습니다. 끊고 새로 넣습니다.")
+    if moved and not password:
+        raise HTTPException(400, "주소·아이디·서버를 바꾸면 비밀번호를 다시 넣어야 합니다.")
     a.update(user=user, from_name=shown, smtp_host=smtp, smtp_port=port, smtp_mode=mode)
     for k, v in (("login", login), ("imap_host", imap)):
         if v:
@@ -248,11 +333,13 @@ def set_account(name: str, body: dict = Body(...), me: dict = Depends(admin)) ->
         else:
             a.pop(k, None)
     a["send_only"] = not imap
+    a["local"] = not imap and bool(body.get("local"))     # the Sent copy stays on this host (sync.take), not in Gmail
     if imap:
         a.setdefault("imap_port", 993)
     if password:
         f = ACCOUNTS.parent / "secrets" / name
         f.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        f.parent.chmod(0o700)                    # one made by hand may be wider
         tmp = f.with_name(f".{name}.{secrets.token_hex(4)}")
         with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:
             out.write(password + "\n")
@@ -261,6 +348,8 @@ def set_account(name: str, body: dict = Body(...), me: dict = Depends(admin)) ->
         a["password_file"] = str(f)
     _put(ACCOUNTS, accts)
     _audit(me.get("username") or "", f"account '{name}' saved" + (", password replaced" if password else ""))
+    _start_loop(True)                            # the first account of a host that had none
+    WAKE.set()
     return {**_shown(a), "login_test": _try_login(a) if password else None}
 
 
@@ -268,7 +357,7 @@ def set_account(name: str, body: dict = Body(...), me: dict = Depends(admin)) ->
 def drop_account(name: str, me: dict = Depends(admin)) -> dict:
     """Cut an account off: its line, its password file and this host's copies of its mail go.
     The mail itself stays on the mail server; naming the account again fetches it back."""
-    accts = _accounts()
+    accts = _accounts(strict=True)
     a = next((x for x in accts if x.get("name") == name), None)
     if a is None:
         raise HTTPException(404, "그 계정이 없습니다.")
@@ -502,7 +591,11 @@ def _go(oid):
         send.deliver(acct, raw, json.loads(rcpt))
         if acct.get("send_only"):               # its server keeps no Sent folder for us
             try:
-                send.keep_copy(next(a for a in accts if a.get("imap_host")), kept)
+                if acct.get("local"):           # an address of our own domain: its mail lives here, so does the copy
+                    with _db() as db:
+                        sync.take(db, kept, sent=True)
+                else:
+                    send.keep_copy(next(a for a in accts if a.get("imap_host")), kept)
             except Exception as e:
                 err = f"copy:{type(e).__name__}"
     except send.Refused as e:
@@ -647,12 +740,57 @@ def fav(body: dict = Body(...), me: dict = Depends(allowed)) -> dict:
 
 # ── read marks, archive, trash ───────────────────────────────────────────────
 
+def _label_name(v) -> str:
+    """A Gmail label as typed here: a/b/c, no part empty, nothing Gmail keeps for itself."""
+    name = unicodedata.normalize("NFC", str(v or "")).strip()
+    if (not name or len(name) > 100 or name[0] == "\\" or any(c in name for c in '"\\') or any(ord(c) < 32 for c in name)
+            or any(not part or part != part.strip() for part in name.split("/"))
+            or name.split("/")[0].lower() in ("[gmail]", "[google mail]", "inbox")):     # Gmail's own folders
+        raise HTTPException(400, "태그 이름이 맞지 않습니다.")
+    return name
+
+
+@app.get("/api/labels")
+def labels_(_: dict = Depends(allowed)) -> dict:
+    """Every label our copies carry, Gmail's own left out."""
+    with _db() as db:
+        got = [v for (v,) in db.execute("SELECT DISTINCT j.value FROM message m, json_each(m.labels) j") if not v.startswith("\\")]
+    return {"labels": sorted(got, key=str.lower)}
+
+
+COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+
+
+@app.put("/api/tag-colors")
+def set_tag_color(body: dict = Body(...), _: dict = Depends(allowed)) -> dict:
+    """One label's colour, [background, text]; none to take it away."""
+    label, c = _label_name(body.get("label")), body.get("color")
+    f = SHARED / "tag-colors.json"
+    if f.exists():                               # there but unreadable (a sync mid-write): saving now would drop the rest
+        try:
+            json.loads(f.read_text())
+        except (OSError, ValueError):
+            raise HTTPException(503, "색 파일을 읽지 못했습니다. 잠시 뒤 다시 해 주세요.") from None
+    colors = _tag_colors()
+    if c is None:
+        colors.pop(label, None)
+    elif isinstance(c, list) and len(c) == 2 and all(isinstance(x, str) and COLOR.fullmatch(x) for x in c):
+        colors[label] = c
+    else:
+        raise HTTPException(400, "색이 맞지 않습니다.")
+    _put(SHARED / "tag-colors.json", colors)
+    return {"tagColors": colors}
+
+
 @app.post("/api/mark")
 def mark(body: dict = Body(...), me: dict = Depends(allowed)) -> dict:
     """Do one thing to mails, on the mail server first and then in our copy:
     read, unread, archive (out of the inbox), inbox (back into it), trash (Gmail keeps it 30 days)."""
     action = body.get("action")
-    if action not in sync.ACTS:
+    label = None
+    if action in ("label", "unlabel"):
+        label = _label_name(body.get("label"))
+    elif action not in sync.ACTS:
         raise HTTPException(400, "그런 동작이 없습니다.")
     try:
         ids = sorted({int(i) for i in body.get("ids") or []})[:500]
@@ -669,14 +807,16 @@ def mark(body: dict = Body(...), me: dict = Depends(allowed)) -> dict:
         rows = db.execute(f"SELECT id, account, folder, uid, flags, labels FROM message WHERE id IN ({','.join('?' * len(ids))})",
                           ids).fetchall() if ids else []
     accts = {a.get("name"): a for a in _accounts() if a.get("imap_host")}
+    known = labels_()["labels"] if action == "label" else ()
     done = 0
     for name in sorted({r[1] for r in rows}):
         mine = [r for r in rows if r[1] == name]
         places = {}
         for r in mine:
             places.setdefault(r[2], []).append(r[3])
+        ours = name == sync.DIRECT              # handed to us straight: no mail server holds it, this copy is all
         try:
-            sync.act(accts[name], places, action)
+            ours or sync.act(accts[name], places, action, label, make=label not in known)
         except Exception as e:                  # nothing changed here either: the two stay alike
             raise HTTPException(502, f"메일 서버에서 바꾸지 못했습니다 ({type(e).__name__}).") from None
         with _db() as db:
@@ -684,10 +824,15 @@ def mark(body: dict = Body(...), me: dict = Depends(allowed)) -> dict:
                 fl, lb = set((flags or "").split()), json.loads(labels or "[]")
                 moved = action == "trash" or (action == "inbox" and folder not in
                                               {n for (n,) in db.execute("SELECT name FROM folder WHERE role='all' AND account=?", (name,))})
+                if ours and action in ("trash", "inbox"):      # the move is made here, and nothing is ever deleted
+                    db.execute("UPDATE message SET folder=? WHERE id=?", ("trash" if action == "trash" else "inbox", mid))
+                    moved = False
                 if moved:                       # it left this folder; the next fetch finds it where it went
                     db.execute("DELETE FROM message WHERE id=?", (mid,))
                     continue
-                how, what = sync.ACTS[action]
+                if label:
+                    lb = [x for x in lb if x != label] + ([label] if action == "label" else [])
+                how, what = sync.ACTS.get(action) or ("", "")
                 if how.endswith("FLAGS") and "LABELS" not in how:
                     fl = fl | {what.strip("()")} if how[0] == "+" else fl - {what.strip("()")}
                 if action in ("archive", "inbox"):

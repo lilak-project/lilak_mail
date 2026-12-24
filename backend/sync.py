@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sqlite3
+import ssl
 import subprocess
 import sys
 from collections import Counter
@@ -140,6 +141,24 @@ def mutf7(s):
                   base64.b64decode(m[1].replace(",", "/") + "===").decode("utf-16-be", "replace"), s)
 
 
+def to_mutf7(s):
+    """Text to IMAP's modified UTF-7: what a label is called on the wire."""
+    out, run = [], []
+
+    def flush():
+        if run:
+            out.append("&" + base64.b64encode("".join(run).encode("utf-16-be")).decode().rstrip("=").replace("/", ",") + "-")
+            run.clear()
+    for c in s:
+        if " " <= c <= "~":
+            flush()
+            out.append("&-" if c == "&" else c)
+        else:
+            run.append(c)
+    flush()
+    return "".join(out)
+
+
 def _loopback(host):
     return host in ("127.0.0.1", "localhost", "::1")
 
@@ -161,7 +180,8 @@ def _password(acct):
 def connect(acct):
     host, port = acct["imap_host"], acct.get("imap_port", 993)
     if acct.get("imap_ssl", True):
-        imap = imaplib.IMAP4_SSL(host, port, timeout=60)
+        # imaplib's own default checks neither the certificate nor the name: anyone on the path could answer
+        imap = imaplib.IMAP4_SSL(host, port, timeout=60, ssl_context=ssl.create_default_context())
     elif _loopback(host):
         imap = imaplib.IMAP4(host, port, timeout=60)
     else:
@@ -341,6 +361,34 @@ def sync_folder(db, imap, account, role, name, days, gm):
     return stored
 
 
+DIRECT = "direct"        # mail handed to this host straight (never fetched): this host's copy is the only one
+
+
+def take(db, raw, sent=False):
+    """Store one mail that was handed to us, or (sent) our copy of one we sent from an address whose
+    mail is kept here; False when we hold it already (the sender tried again).
+    It gets a place of its own: account `direct`, folders `inbox` (all) and `trash`, kept here alone."""
+    label = "\\Sent" if sent else "\\Inbox"
+    with db:
+        # first, so the write lock is ours before the next number is read
+        db.executemany("INSERT OR IGNORE INTO folder VALUES(?, ?, ?, 0, NULL, 1)",
+                       [(DIRECT, "inbox", "all"), (DIRECT, "trash", "trash")])
+        uid = db.execute("SELECT coalesce(max(uid), 0) + 1 FROM message WHERE account=?", (DIRECT,)).fetchone()[0]
+        d = mailparse.derive(raw, None, f"{DIRECT}/{uid}")
+        old = d["message_id"] and db.execute("SELECT id, labels FROM message WHERE account=? AND message_id=?",
+                                             (DIRECT, d["message_id"])).fetchone()
+        if old:                                 # a mail to ourselves is one mail, sent and received (as in Gmail)
+            have = json.loads(old[1] or "[]")
+            if label not in have:
+                db.execute("UPDATE message SET labels=?, flags=CASE WHEN ? THEN flags ELSE '' END WHERE id=?",
+                           (json.dumps(have + [label]), sent, old[0]))
+            return False
+        now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        db.execute(INSERT, {"account": DIRECT, "folder": "inbox", "uid": uid, "gm_msgid": None, "gm_thrid": None,
+                            "labels": json.dumps([label]), "flags": "\\Seen" if sent else "", "internaldate": now, "size": len(raw), **d, "raw": raw})
+    return True
+
+
 def _states(imap, uids, gm):
     """{uid: (flags, labels as JSON)} as the server has them now, for mails we already hold."""
     out = {}
@@ -388,12 +436,19 @@ ACTS = {"star": ("+FLAGS", "(\\Flagged)"), "unstar": ("-FLAGS", "(\\Flagged)"), 
         "inbox": ("+X-GM-LABELS", "(\\Inbox)"), "trash": ("+X-GM-LABELS", "(\\Trash)")}
 
 
-def act(acct, places, action):
+def act(acct, places, action, label=None, make=True):
     """Do one thing to mails on the server. `places` is {folder: [uid]}.
-    trash is Gmail's own move to the trash (kept there 30 days); nothing here deletes for good."""
-    how = ACTS[action]
+    trash is Gmail's own move to the trash (kept there 30 days); nothing here deletes for good.
+    label / unlabel put one Gmail label on, or take it off; a label that is new is made first."""
+    wire = label and _quote(to_mutf7(label))
+    how = ACTS.get(action) or (("+" if action == "label" else "-") + "X-GM-LABELS", f"({wire})")
     imap = connect(acct)
     try:
+        if action == "label" and make:           # one we already hold a mail under is there: a round trip saved
+            try:
+                imap.create(wire)                # NO when it is there already
+            except imaplib.IMAP4.error:
+                pass
         for folder, uids in places.items():
             _ok(imap.select(_quote(folder)), "폴더 열기")              # read-write
             _ok(imap.uid("STORE", _set(sorted(uids)), *how), "바꾸기")

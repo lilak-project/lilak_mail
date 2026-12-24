@@ -100,7 +100,7 @@ class Handler(socketserver.StreamRequestHandler):
                         m.uid = max([x.uid for x in bin_["msgs"]], default=0) + 1
                         bin_["msgs"].append(m)
                     else:
-                        quoted = ['"' + v.replace("\\", "\\\\") + '"' for v in vals]
+                        quoted = ['"' + v.strip('"').replace("\\", "\\\\") + '"' for v in vals]
                         m.labels = [x for x in m.labels if x not in quoted] + (quoted if how[0] == "+" else [])
                 send(f"{tag} OK stored")
             elif cmd == "APPEND":               # APPEND "folder" (flags) "date" {n}  then the bytes

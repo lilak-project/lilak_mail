@@ -49,3 +49,10 @@
 .ml-env.on, .ml-row.unread .ml-env.on { color: #e6a700; }
 /* dark: the mail's white page turned over (its pictures are turned back inside, App.jsx) */
 .ml-frame.dark { filter: invert(1) hue-rotate(180deg); }
+
+/* tags on an open conversation, and the tags that are buttons (to pick one, to pick its colour) */
+.ml-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 0 0 8px; }
+.ml-tag-x { border: 0; background: none; color: inherit; padding: 0 0 0 4px; cursor: pointer; font: inherit; }
+.ml-tag-pick { cursor: pointer; font-family: inherit; margin-right: 0; }
+.ml-tag-pick.on { outline: 2px solid var(--rk-ink); outline-offset: 1px; }
+.ml-wide { flex: 1; min-width: 12em; }

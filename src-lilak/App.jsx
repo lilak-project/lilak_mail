@@ -115,7 +115,35 @@ function Message({ m, open, onToggle, onWrite }) {
   )
 }
 
-function Thread({ at, box, onWrite, onChanged, onClose }) {
+/* The conversation's Gmail labels: × takes one off, the box puts one on (a name not there yet is made in Gmail too). */
+function Tags({ msgs, colors, onPut }) {
+  const [all, setAll] = useState(null)       // every label we know, asked for when the box opens
+  const [q, setQ] = useState('')
+  const [said, setSaid] = useState('')
+  const have = [...new Set(msgs.flatMap((m) => m.labels || []))].filter((g) => !g.startsWith('\\'))
+  const put = (action, label) => { setQ(''); setSaid(''); onPut(action, label).catch((e) => setSaid(tr('ml_mark_failed', e.message))) }
+  const want = q.trim()
+  const near = (all || []).filter((g) => !have.includes(g) && g.toLowerCase().includes(want.toLowerCase())).slice(0, 12)
+  return (
+    <div className="ml-tags">
+      {have.map((g) => (
+        <span key={g} className="ml-tag" style={tagStyle(colors, g)}>{g}
+          <button type="button" className="ml-tag-x" aria-label={tr('ml_tag_off', g)} title={tr('ml_tag_off', g)} onClick={() => put('unlabel', g)}>×</button></span>))}
+      {all
+        ? <>
+          <input className="rl-in" style={{ width: '16ch' }} value={q} autoFocus placeholder={tr('ml_tag_name')} aria-label={tr('ml_tag_name')} spellCheck={false}
+            onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && want) put('label', want); if (e.key === 'Escape') setAll(null) }} />
+          {near.map((g) => <button key={g} type="button" className="ml-tag ml-tag-pick" style={tagStyle(colors, g)} onClick={() => put('label', g)}>{g}</button>)}
+          {want && !(all.includes(want) || have.includes(want)) && <button type="button" className="rl-btn" onClick={() => put('label', want)}>{tr('ml_tag_new', want)}</button>}
+          <button type="button" className="rl-btn" onClick={() => setAll(null)}>{tr('ml_close')}</button>
+        </>
+        : <button type="button" className="rl-btn" onClick={() => getJson('labels').then((j) => setAll(j.labels), () => setAll([]))}>{tr('ml_tag_add')}</button>}
+      {said && <span className="rl-warn" role="status">{said}</span>}
+    </div>
+  )
+}
+
+function Thread({ at, box, colors, onWrite, onChanged, onClose }) {
   const [msgs, setMsgs] = useState(null)
   const [open, setOpen] = useState({})
   const [err, setErr] = useState('')
@@ -147,9 +175,19 @@ function Thread({ at, box, onWrite, onChanged, onClose }) {
     } catch (e) { setErr(tr('ml_mark_failed', e.message)) }
     setBusy(false); setSure(false)
   }
+  // shown at once, sent after (a login to the mail server takes a second or two); put back if it is refused
+  const tag = async (action, label) => {
+    const was = msgs
+    setMsgs((ms) => ms.map((m) => ({ ...m, labels: [...(m.labels || []).filter((g) => g !== label), ...(action === 'label' ? [label] : [])] })))
+    try {
+      await send('mark', 'POST', { ids: was.map((m) => m.id), action, label })
+      onChanged()
+    } catch (e) { setMsgs(was); throw e }
+  }
   return (
     <div className="ml-thread">
       <h2 className="ml-subject">{at.subject || tr('ml_no_subject')}</h2>
+      {box !== 'trash' && box !== 'junk' && <Tags msgs={msgs} colors={colors} onPut={tag} />}
       <div className="ml-acts ml-acts-top">
         {box !== 'trash' && box !== 'junk' && inInbox && <button type="button" className="rl-btn" disabled={busy} onClick={() => act('archive', box === 'inbox')}>{tr('ml_archive')}</button>}
         {!inInbox && <button type="button" className="rl-btn" disabled={busy} onClick={() => act('inbox', box === 'trash' || box === 'junk')}>{tr('ml_to_inbox')}</button>}
@@ -332,12 +370,70 @@ function Settings({ me, onClose, onSaved }) {
         <button type="button" className="rl-btn" onClick={onClose}>{tr('ml_close')}</button>
         <span className="rl-hint" role="status">{said}</span>
       </div>
+      <TagColors colors={me.tagColors || {}} onSaved={onSaved} />
       <Accounts onSaved={onSaved} />
+      {me.admin && <Inbound on={me.inbound} onSaved={onSaved} />}
+    </div>
+  )
+}
+
+/* Mail for our own domain, handed in by a Cloudflare Email Worker (cloudflare/inbound-worker.js).
+   Its key is made here and shown this once; a second press is asked for before an old key stops working. */
+function Inbound({ on, onSaved }) {
+  const [key, setKey] = useState('')
+  const [sure, setSure] = useState('')
+  const [said, setSaid] = useState('')
+  const run = (method) => api('inbound-key', { method }).then((r) => r.json())
+    .then((j) => { setKey(j.key || ''); setSure(''); setSaid(''); onSaved() }, (e) => { setSure(''); setSaid(tr('ml_failed', e.message)) })
+  const ask = (method) => (on && sure !== method ? setSure(method) : run(method))
+  return (
+    <div className="ml-accts">
+      <b>{tr('ml_in_title')}</b>
+      <span className="rl-hint">{tr(on ? 'ml_in_on' : 'ml_in_off')}</span>
+      <label className="ml-set-row"><span>INBOUND_URL</span><input className="rl-in ml-wide" readOnly value={new URL(`${PORTAL_BASE}/api/inbound`, window.location.href).href} onFocus={(e) => e.target.select()} /></label>
+      {key && <label className="ml-set-row"><span>INBOUND_KEY</span><input className="rl-in ml-wide" readOnly value={key} onFocus={(e) => e.target.select()} /></label>}
+      {key && <span className="rl-hint">{tr('ml_in_once')}</span>}
+      <div className="ml-set-row">
+        <button type="button" className={`rl-btn${sure === 'POST' ? ' rl-warn' : ''}`} onClick={() => ask('POST')}>{tr(sure === 'POST' ? 'ml_in_new_yes' : on ? 'ml_in_new' : 'ml_in_make')}</button>
+        {on && <button type="button" className={`rl-btn${sure === 'DELETE' ? ' rl-warn' : ''}`} onClick={() => ask('DELETE')}>{tr(sure === 'DELETE' ? 'ml_in_shut_yes' : 'ml_in_shut')}</button>}
+        {sure && <button type="button" className="rl-btn" onClick={() => setSure('')}>{tr('ml_send_back2')}</button>}
+        <span className="rl-hint" role="status">{sure ? tr('ml_in_sure') : said}</span>
+      </div>
+    </div>
+  )
+}
+
+const PALETTE = [['#fde3df', '#cc3a21'], ['#cc3a21', '#ffffff'], ['#e66550', '#ffffff'], ['#ffd6a2', '#a2350f'], ['#fcda83', '#4a3a00'], ['#44b984', '#0b4f30'],
+  ['#0b804b', '#ffffff'], ['#98d7e4', '#0d3b44'], ['#2da2bb', '#ffffff'], ['#a4c2f4', '#1c4587'], ['#3c78d8', '#ffffff'], ['#ffffff', '#3c78d8'],
+  ['#e4d7f5', '#5b2f9c'], ['#fcdee8', '#b6194a'], ['#efefef', '#434343'], ['#000000', '#ffffff']]
+
+/* A colour for each label: press a label, then a swatch. Kept here (Gmail does not hand its colours out). */
+function TagColors({ colors, onSaved }) {
+  const [all, setAll] = useState([])
+  const [at, setAt] = useState('')
+  const [said, setSaid] = useState('')
+  useEffect(() => { getJson('labels').then((j) => setAll(j.labels), () => {}) }, [])
+  const names = [...new Set([...all, ...Object.keys(colors)])].sort((a, b) => a.localeCompare(b))
+  const paint = (color) => send('tag-colors', 'PUT', { label: at, color }).then(() => { setSaid(''); onSaved() }, (e) => setSaid(tr('ml_failed', e.message)))
+  if (!names.length) return null
+  return (
+    <div className="ml-accts">
+      <b>{tr('ml_tc_title')}</b>
+      <div className="ml-set-row">
+        {names.map((g) => <button key={g} type="button" className={`ml-tag ml-tag-pick${at === g ? ' on' : ''}`} aria-pressed={at === g} style={tagStyle(colors, g)} onClick={() => setAt(at === g ? '' : g)}>{g}</button>)}
+      </div>
+      {at && <div className="ml-set-row">
+        <span className="rl-hint">{tr('ml_tc_for', at)}</span>
+        {PALETTE.map((c) => <button key={c.join()} type="button" className="ml-tag ml-tag-pick" style={{ background: c[0], color: c[1], borderColor: c[0] }} aria-label={c.join(' ')} onClick={() => paint(c)}>Aa</button>)}
+        <button type="button" className="rl-btn" onClick={() => paint(null)}>{tr('ml_tc_none')}</button>
+        {said && <span className="rl-warn" role="status">{said}</span>}
+      </div>}
     </div>
   )
 }
 
 const GMAIL = { imap_host: 'imap.gmail.com', smtp_host: 'smtp.gmail.com', smtp_port: 465, smtp_mode: 'ssl' }
+const OWN = { imap_host: '', smtp_host: 'smtp.mx.cloudflare.net', smtp_port: 465, smtp_mode: 'ssl', login: 'api_token', local: true }   // Cloudflare Email Sending; the password is an API token
 const SMTP_ONLY = { imap_host: '', smtp_host: '', smtp_port: 25, smtp_mode: 'starttls' }
 const ACCT_FIELDS = [['user', 22], ['from_name', 14], ['login', 12], ['imap_host', 16], ['smtp_host', 16], ['smtp_port', 5]]
 
@@ -391,6 +487,7 @@ function Accounts({ onSaved }) {
       <div className="ml-set-row">
         <button type="button" className="rl-btn" onClick={() => add(GMAIL)}>{tr('ml_ac_add_gmail')}</button>
         <button type="button" className="rl-btn" onClick={() => add(SMTP_ONLY)}>{tr('ml_ac_add_smtp')}</button>
+        <button type="button" className="rl-btn" onClick={() => add(OWN)}>{tr('ml_ac_add_own')}</button>
         <span className="rl-hint">{tr('ml_ac_hint')}</span>
       </div>
     </div>
@@ -528,7 +625,7 @@ export default function App() {
               set={(patch) => setDrafts((ds) => (ds[etab.id] ? { ...ds, [etab.id]: { ...ds[etab.id], ...patch } } : ds))} />
           </div>
         )}
-        {etab && etab.kind !== 'write' && <div className="rl-edit" key={etab.id}><Thread at={etab} box={etab.box} onWrite={write} onChanged={() => again.current?.()} onClose={() => panes.close(etab.id)} /></div>}
+        {etab && etab.kind !== 'write' && <div className="rl-edit" key={etab.id}><Thread at={etab} box={etab.box} colors={me.tagColors} onWrite={write} onChanged={() => again.current?.()} onClose={() => panes.close(etab.id)} /></div>}
       </div>
     )
   }

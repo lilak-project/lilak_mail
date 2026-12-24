@@ -196,6 +196,25 @@ def test_no_plain_password_leaves_this_computer():
             pass
 
 
+def test_an_address_of_our_own_keeps_its_sent_copy_here():
+    """Sent from an account marked `local`: the copy goes into this host's own store (the Sent box), not
+    Gmail's. The same mail then handed in (it was to ourselves) is that one mail, back in the inbox, unread."""
+    own = "me@own.test"
+    (TMP / "accounts.json").write_text(json.dumps(ACCTS + [{**ACCTS[1], "name": "own", "user": own, "local": True}]))
+    try:
+        n_sent = len(IMAP.folders["[Gmail]/Sent Mail"]["msgs"])
+        got = post({"from": own, "to": own, "subject": "to myself", "text": "x"})
+        assert state(got["id"]) == {**state(got["id"]), "state": "sent", "error": None}
+        assert IB.mails[-1][0] == own and len(IMAP.folders["[Gmail]/Sent Mail"]["msgs"]) == n_sent
+        box = lambda b: [t for t in API.get("/api/threads", params={"box": b}, headers=ADMIN).json()["threads"] if t["subject"] == "to myself"]   # noqa: E731
+        assert [(t["account"], t["unread"]) for t in box("sent")] == [("direct", 0)] and not box("inbox")
+        with main._db() as db:
+            assert sync.take(db, IB.mails[-1][2]) is False
+        assert [(t["unread"], t["kind"]) for t in box("inbox")] == [(1, "to")] and len(box("sent")) == 1
+    finally:
+        (TMP / "accounts.json").write_text(json.dumps(ACCTS))
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
