@@ -45,7 +45,7 @@ def addrs(text):
     return out
 
 
-def build(sender, to, cc, bcc, subject, text, files=(), reply=None):
+def build(sender, to, cc, bcc, subject, text, files=(), reply=None, htm=""):
     """(raw bytes, envelope recipients, raw with a Bcc line for our own Sent copy).
     `sender` is (name, addr); `files` are {name, type, data}; `reply` is the parsed mail answered."""
     rcpt = list(dict.fromkeys(a for _, a in [*to, *cc, *bcc]))
@@ -69,6 +69,8 @@ def build(sender, to, cc, bcc, subject, text, files=(), reply=None):
             msg["In-Reply-To"] = mid
             msg["References"] = " ".join([*refs[-20:], mid])
     msg.set_content(text or "", charset="utf-8", cte="base64")
+    if htm:                                     # written with sizes or bold: both ways, the plain one first
+        msg.add_alternative(f'<div style="white-space:pre-wrap">{htm}</div>', subtype="html", charset="utf-8", cte="base64")
     for f in files:
         main, _, sub = (f.get("type") or "").partition("/")
         if not re.fullmatch(r"[\w.+-]+", main) or not re.fullmatch(r"[\w.+-]+", sub):

@@ -171,6 +171,9 @@ def test_drafts_stay_until_sent_or_thrown_away():
     for who in (token("manager", "boss"), {}):
         assert API.get("/api/drafts", headers=who).status_code in (401, 403)
         assert API.put("/api/drafts/0", json=d, headers=who).status_code in (401, 403)
+    API.put(f"/api/drafts/{did}", json={**d, "reply_to": 7}, headers=ADMIN)
+    row = API.get("/api/drafts", headers=ADMIN).json()["drafts"][0]
+    assert (row["reply_to"], row["forward_of"]) == (7, 0), "답장을 다시 누르면 이것으로 찾는다"
     assert API.delete(f"/api/drafts/{did}", headers=ADMIN).json() == {"deleted": True}
     assert API.get(f"/api/drafts/{did}", headers=ADMIN).status_code == 404
     assert API.put(f"/api/drafts/{did}", json=d, headers=ADMIN).status_code == 404
@@ -188,6 +191,20 @@ def test_a_favourite_is_ours_alone():
     assert not box("all")["mail 4"]["fav"]
     assert API.post("/api/fav", json={"on": True}, headers=ADMIN).status_code == 400
     assert API.post("/api/fav", json={**at, "on": True}).status_code in (401, 403)
+
+
+def test_a_conversation_keeps_links_of_its_own():
+    found = API.get("/api/linkable?q=mail 4", headers=ADMIN).json()["items"]
+    rid = next(x["id"] for x in found if x["label"] == "mail 4")
+    one = {"svc": "note", "proj": "note", "id": "n1", "label": "a note"}
+    assert API.get(f"/api/linked?id={rid}", headers=ADMIN).json() == {"linked": []}
+    assert API.put("/api/linked", json={"id": rid, "linked": [one]}, headers=ADMIN).json() == {"linked": [one]}
+    assert API.get(f"/api/linked?id={rid}", headers=ADMIN).json() == {"linked": [one]}
+    API.put("/api/linked", json={"id": rid, "linked": []}, headers=ADMIN)
+    assert not list((main.SHARED / "linked").glob("*.json"))
+    assert API.get("/api/linked?id=none:1", headers=ADMIN).status_code == 404
+    assert API.put("/api/linked", json={"id": rid, "linked": [{}]}, headers=ADMIN).status_code == 400
+    assert API.get("/api/linkable").status_code in (401, 403)
 
 
 def test_drafts_and_favourites_are_files_portal_sync_can_carry():

@@ -2,6 +2,7 @@ import './strings.js'
 import { createRoot } from 'react-dom/client'
 import 'racklist/rack.css'
 import './mail.css'
-import App from './App.jsx'
+import App, { Solo } from './App.jsx'
 
-createRoot(document.getElementById('root')).render(<App />)
+const solo = new URLSearchParams(window.location.search).get('solo')
+createRoot(document.getElementById('root')).render(solo ? <Solo id={solo} /> : <App />)

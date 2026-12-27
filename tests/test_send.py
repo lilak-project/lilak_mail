@@ -215,6 +215,109 @@ def test_an_address_of_our_own_keeps_its_sent_copy_here():
         (TMP / "accounts.json").write_text(json.dumps(ACCTS))
 
 
+def test_formatted_text_goes_both_ways_and_an_agent_is_held_back():
+    dirty = '<b>굵게</b><img src=https://x.test/a.png><script>x()</script><font size="5" onclick="x()">큰</font><a href="javascript:x()">l</a>'
+    assert main.mailparse.outgoing(dirty) == '<b>굵게</b><font size="5">큰</font>l'
+    got = post({"from": ME, "to": "a@ex.test", "subject": "s", "text": "굵게 큰", "html": dirty})
+    assert state(got["id"])["state"] == "sent"
+    raw = GM.mails[-1][2]
+    assert b"multipart/alternative" in raw and b"text/html" in raw and b"text/plain" in raw
+
+    def draft(to):
+        return API.put("/api/drafts/0", json={"from": ME, "to": to, "subject": "s", "text": "t", "by": "bot"}, headers=ADMIN).json()["id"]
+
+    def agent(did):
+        return API.post(f"/api/mcp-send/{did}", headers=ADMIN)
+
+    with main._db() as db:                   # a mail in Sent: park has been written to
+        sync.take(db, f"From: {ME}\r\nTo: park@ex.test\r\nMessage-ID: <s1@ex.test>\r\n\r\nx".encode(), sent=True)
+    did = draft("park@ex.test")
+    assert agent(did).status_code == 403, "off until a person switches it on"
+    assert API.put("/api/mcp-send", json={"on": True, "unattended": True}, headers=ADMIN).json() == {"on": True, "unattended": True}
+    assert agent(draft("stranger@evil.test")).status_code == 403, "an address never written to"
+    with main._db() as db:                   # a mail "from" us that only came in: who it names does not count
+        sync.take(db, f"From: {ME}\r\nTo: stranger@evil.test\r\nMessage-ID: <forged@evil.test>\r\n\r\nx".encode())
+    assert agent(draft("stranger@evil.test")).status_code == 403
+    main.DELAY = 1.0
+    try:
+        first = agent(did)
+        assert first.status_code == 202, first.text
+        assert agent(did).status_code == 409, "one draft goes once"
+        assert state(first.json()["id"])["state"] == "sent"
+        time.sleep(0.2)
+    finally:
+        main.DELAY = 0.3
+    assert API.get(f"/api/drafts/{did}", headers=ADMIN).status_code == 404
+    API.put("/api/mcp-send", json={"on": False}, headers=ADMIN)
+
+
+def test_a_signature_goes_under_what_is_written_and_above_the_earlier_mail():
+    assert API.put("/api/signatures", json={ME: "  홍길동\r\n010  "}, headers=ADMIN).json() == {ME: "홍길동\n010"}
+    assert API.get("/api/compose", headers=ADMIN).json()["text"] == "\n\n-- \n홍길동\n010"
+    with main._db() as db:
+        mine = db.execute("SELECT id FROM message WHERE message_id=?", ("<s1@ex.test>",)).fetchone()[0]
+    text = API.get("/api/compose", params={"mid": mine, "mode": "reply"}, headers=ADMIN).json()["text"]
+    assert text.index("홍길동") < text.index(":\n> ")
+    assert API.put("/api/signatures", json={ME: ""}, headers=ADMIN).json() == {}
+
+
+def test_an_agent_sends_only_its_own_draft_and_calls_at_once_do_not_slip_past():
+    from concurrent.futures import ThreadPoolExecutor
+    API.put("/api/mcp-send", json={"on": True, "unattended": True}, headers=ADMIN)
+    with main._db() as db:
+        db.execute("DELETE FROM outbox")
+        db.commit()
+
+    def draft(**more):
+        return API.put("/api/drafts/0", json={"from": ME, "to": "park@ex.test", "subject": "s", "text": "t", **more}, headers=ADMIN).json()["id"]
+
+    def agent(did):
+        return API.post(f"/api/mcp-send/{did}", headers=ADMIN).status_code
+
+    assert agent(draft()) == 403, "a draft a person wrote is not an agent's to send"
+    main.DELAY = 2.0
+    real = main.send.build
+    main.send.build = lambda *a, **k: (time.sleep(0.2), real(*a, **k))[1]   # widen the gap between check and record
+    try:
+        with ThreadPoolExecutor(8) as pool:
+            same = list(pool.map(agent, [draft(by="bot")] * 8))
+            assert same.count(202) == 1, same
+            many = list(pool.map(agent, [draft(by="bot") for _ in range(12)]))
+        assert many.count(202) == main.MCP_HOURLY - 1 and many.count(429) == 12 - many.count(202), many
+        time.sleep(2.5)
+    finally:
+        main.send.build, main.DELAY = real, 0.3
+        API.put("/api/mcp-send", json={"on": False}, headers=ADMIN)
+
+
+def test_without_unattended_sending_only_a_draft_a_person_opened_goes():
+    with main._db() as db:
+        db.execute("DELETE FROM outbox")
+        db.commit()
+    assert API.put("/api/mcp-send", json={"on": True}, headers=ADMIN).json() == {"on": True, "unattended": False}
+    body = {"from": ME, "to": "park@ex.test", "subject": "s", "text": "t", "by": "bot", "seen": True}
+    did = API.put("/api/drafts/0", params={"via": "mcp:bot"}, json=body, headers=ADMIN).json()["id"]
+
+    def agent():
+        return API.post(f"/api/mcp-send/{did}", headers=ADMIN).status_code
+
+    def seen(**params):
+        return API.post(f"/api/drafts/{did}/seen", params=params, headers=ADMIN).status_code
+
+    API.get(f"/api/drafts/{did}", headers=ADMIN)
+    assert agent() == 403, "nobody has opened it, and a body cannot say otherwise"
+    assert seen(via="mcp:bot") == 403 and agent() == 403
+    assert seen() == 200
+    API.put(f"/api/drafts/{did}", params={"via": "mcp:bot"}, json=body, headers=ADMIN)
+    assert agent() == 403, "rewritten by an agent: unopened again"
+    seen()
+    API.put(f"/api/drafts/{did}", json=body, headers=ADMIN)      # a person's edit keeps it opened
+    assert agent() == 202
+    time.sleep(0.6)
+    API.put("/api/mcp-send", json={"unattended": True}, headers=ADMIN)
+    assert API.put("/api/mcp-send", json={"on": False}, headers=ADMIN).json() == {"on": False, "unattended": False}
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

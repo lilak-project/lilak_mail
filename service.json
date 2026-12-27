@@ -18,7 +18,9 @@
   "capabilities": {
     "multi_project": true,
     "single_project": true,
-    "import_export": false
+    "set_whole": true,
+    "import_export": false,
+    "links": true
   },
   "icon": "mailbox",
   "color": "#1e3a5f",

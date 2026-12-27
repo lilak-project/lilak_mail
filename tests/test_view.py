@@ -159,6 +159,14 @@ def test_threads():
     assert [t["thread"] for t in get("/api/threads", box="all", limit=2, before=page["more"])["threads"]] == ["72"]
 
 
+def test_addresses_offered_while_typing():
+    got = get("/api/addresses", q="ex.test")["addresses"]
+    assert got and all("@ex.test" in a for a in got) and len(got) <= 8
+    assert get("/api/addresses", q="gmail.test")["addresses"] == [], "내 주소는 권하지 않는다"
+    assert get("/api/addresses", q="")["addresses"] == [] and get("/api/addresses", q='%_"')["addresses"] == []
+    assert API.get("/api/addresses", params={"q": "ex"}).status_code in (401, 403)
+
+
 def test_search():
     assert set(subjects(box="all", q="회의")) == {"회의 안내", "Re: 회의 안내"}, "두 글자도 찾는다"
     assert subjects(box="all", q="똠방각하") == ["회의 안내 똠"]            # the mail that matched, not its thread's newest
@@ -214,6 +222,42 @@ def test_html_asks_for_nothing():
     assert shown["blocked"] == 0 and "img-src data: https:" in shown["html"]
 
 
+def test_outlook_and_original_message_fold_to_the_end():
+    o = mailparse.clean_html('<div><div>네</div><div><div id="appendonsend"></div><hr><div id="divRplyFwdMsg">From: a</div></div>'
+                             '<div>옛 본문</div></div>')[0]
+    assert o.count("<details") == 1 and o.index("네") < o.index("<details") < o.index("From: a")
+    assert o.index("옛 본문") < o.index("</details>"), "표시가 감싼 칸 안에 있어도 끝까지 접힌다"
+    m = mailparse.clean_html('<div><p>네</p><div><p>-----Original Message-----</p></div><p>옛</p></div>')[0]
+    assert m.index("<details") < m.index("Original Message") and m.index("옛") < m.index("</details>")
+    assert "<details" not in mailparse.clean_html('<p>-----Original Message-----</p><p>forwarded only</p>')[0]
+    assert mailparse.fold_text("ok\n-----Original Message-----\nFrom: a\nold") == [[False, "ok"], [True, "-----Original Message-----\nFrom: a\nold"]]
+
+
+def test_list_says_what_a_mail_is():
+    rows = {t["thread"]: t for t in get("/api/threads", box="inbox")["threads"]}
+    talk, lone = rows["71"], rows["74"]
+    assert talk["count"] == 2 and talk["files"] == 3, "받은편지함에 한 통뿐이어도 내 답장과 그 첨부까지 센다"
+    assert (lone["count"], lone["files"]) == (1, 0), lone      # `solo` needs an account that sends: seen in tests/demo.py
+    assert mailparse.derive(raw_mails()[3][0])["has_attach"] == 3, "본문 그림은 세지 않는다"
+
+
+def test_quotes_fold():
+    # the sure marks fold, once, around the whole quote; the mail cannot bring a <details> of its own
+    g = mailparse.clean_html('<div>네</div><div class="gmail_quote"><div>On x wrote:</div>'
+                             '<blockquote class="gmail_quote">옛 <div class="gmail_quote">더 옛</div></blockquote></div><p>끝</p>')[0]
+    assert g.count("<details") == 1 and g.index("네") < g.index("<details") < g.index("On x wrote")
+    assert g.index("더 옛") < g.index("</details>") < g.index("끝")
+    a = mailparse.clean_html('<p>ok</p><blockquote type="cite">old</blockquote>')[0]
+    assert '<details class="lk-q">' in a and a.index("old") < a.index("</details>")
+    plain = mailparse.clean_html('<p>ok</p><blockquote>a quote of someone</blockquote><details><summary>x</summary>y</details>')[0]
+    assert "<details" not in plain and "<summary" not in plain
+    assert "<details" not in mailparse.clean_html('<div class="gmail_quote">forwarded only</div>')[0], "인용뿐인 메일은 펴 둔다"
+    parts = mailparse.fold_text("네 알겠습니다.\n\nOn Mon, a@b.test wrote:\n> 첫 줄\n>\n\n> 둘째\n\n감사합니다")
+    assert parts == [[False, "네 알겠습니다.\n"], [True, "On Mon, a@b.test wrote:\n> 첫 줄\n>\n\n> 둘째"], [False, "\n감사합니다"]], parts
+    assert mailparse.fold_text("> only\n> quote") == [[False, "> only\n> quote"]]
+    assert mailparse.fold_text("no quote: here") == [[False, "no quote: here"]]
+
+
 def test_attachment_is_only_a_download():
     reply = get("/api/thread", account="gmail", thread="71", box="all")["messages"][1]["id"]
     n = next(f["n"] for f in get(f"/api/message/{reply}")["files"] if f["name"].endswith(".html"))
@@ -232,13 +276,14 @@ def test_who_may_enter():
     for path in ("/api/me", "/api/thread?account=gmail&thread=71", "/api/message/1", "/api/message/1/file/0"):
         assert code(token("manager", "kim"), path) == 403, path
     put = lambda h, name: API.put("/api/manager", json={"manager": name}, headers=h).status_code
-    assert put(token("manager", "kim"), "kim") == 403 and put(ADMIN, "kim lee") == 400 and put(ADMIN, "kim") == 200
+    assert put(token("manager", "kim"), "kim") == 403 and put(ADMIN, "kim,lee") == 400 and put(ADMIN, "kim") == 200
     assert code(token("manager", "kim")) == 200 and code(token("manager", "lee")) == 403
     assert code(token("user", "kim")) == 403, "이름이 같아도 매니저가 아니면 안 된다"
-    assert put(token("manager", "kim"), "lee") == 403 and put(ADMIN, "") == 200
-    assert code(token("manager", "kim")) == 403
+    assert code(token("manager", "kim"), "/api/accounts") == 200, "적힌 매니저는 admin과 같다"
+    assert put(token("manager", "lee"), "lee") == 403 and put(token("manager", "kim"), "") == 200
+    assert code(token("manager", "kim")) == 403 and code(token("manager", "kim"), "/api/accounts") == 403
     log = (TMP / "data" / "audit.log").read_text()
-    assert log.count("\n") == 2 and "'' -> 'kim'" in log and "'kim' -> ''" in log
+    assert log.count("\n") == 2 and "'' -> 'kim'" in log and "kim\tmanager: 'kim' -> ''" in log
     assert oct(os.stat(TMP / "data" / "access.json").st_mode & 0o777) == "0o600"
     assert get("/api/me")["addresses"] == [ME, WORK]
 

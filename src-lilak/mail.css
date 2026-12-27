@@ -1,26 +1,100 @@
 /* mail — drawn in the rack frame (rack.css: .rl-bar, .rl-rail, .rl-pane, .rl-foot); only what a mail adds is here. */
-.ml-settings { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; background: var(--rk-panel); border-bottom: 2px solid var(--rk-edge); }
-.ml-accts { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--rk-line); }
+.ml-accts { display: flex; flex-direction: column; gap: 8px; }
 .ml-set-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .ml-row { cursor: pointer; }
 .ml-row:hover { background: var(--rk-hover); }
 .ml-row.on { background: var(--rk-hover); box-shadow: inset 4px 0 0 var(--rk-ink); }
-.ml-row.unread .rl-c { color: var(--rk-ink); font-weight: 600; }
+.ml-row.unread .rl-c { color: var(--rk-ink); }
 .ml-row .rl-c { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ml-count, .ml-snip, .ml-clip { font-style: normal; font-weight: 400; color: var(--rk-mute); }
-.ml-thread { padding: 10px 12px 24px; }
-.ml-subject { margin: 0 0 8px; font-size: 17px; color: var(--rk-ink); }
-.ml-msg { margin-bottom: 6px; background: var(--rk-panel); border: 1px solid var(--rk-edge); }
-.ml-msg-head { display: flex; justify-content: space-between; gap: 10px; width: 100%; min-height: 30px; padding: 4px 10px; border: 0; background: var(--rk-gut); color: var(--rk-text); font: inherit; text-align: left; cursor: pointer; }
-.ml-msg.open .ml-msg-head { border-bottom: 1px solid var(--rk-line); }
-.ml-msg.unread .ml-who { font-weight: 600; color: var(--rk-ink); }
+/* an open mail takes the whole pane: no card inside it, lines only, the page itself fills what is left */
+.ml-thread { display: flex; flex-direction: column; height: 100%; }
+/* the subject and the details stay; only the mail's own page moves */
+.ml-thread > :not(.ml-main) { flex: none; }
+.ml-main { flex: 1; min-height: 0; display: flex; }
+/* the trail: a column of numbers under the info mark, as wide as it; under the pointer it lies over the mail as a list */
+.ml-trail { flex: none; position: relative; width: 34px; border-right: 1px solid var(--rk-line); background: var(--ml-bar); }
+.ml-trail > div { position: absolute; inset: 0 auto 0 0; z-index: 2; width: 34px; overflow: hidden auto; scrollbar-width: none; background: var(--ml-bar); }
+.ml-trail > div::-webkit-scrollbar { display: none; }  /* the numbers still scroll, without a bar in the narrow column */
+.ml-trail.open > div { width: min(280px, 80vw); box-shadow: 1px 0 0 var(--rk-edge), 6px 0 14px rgb(15 23 42 / .14); }
+.ml-trail.away > div { z-index: 60; }
+.ml-trail.back > div { box-shadow: -1px 0 0 var(--rk-edge), -6px 0 14px rgb(15 23 42 / .14); }
+.ml-trail.back .ml-step { flex-direction: row-reverse; padding: 0 0 0 8px; }
+.ml-trail.back .ml-step.on { box-shadow: inset -4px 0 0 var(--rk-ink); }
+/* a pane docked left of the list: the trail stands on its right, so it opens toward the list */
+.ml-flip > .ml-main { flex-direction: row-reverse; }
+.ml-flip .ml-trail { border-right: 0; border-left: 1px solid var(--ml-bar-l); }
+.ml-flip .ml-trail > div { inset: 0 0 0 auto; }
+.ml-step { display: flex; align-items: center; gap: 8px; width: 100%; height: 26px; padding: 0 8px 0 0; border: 0; border-bottom: 1px solid var(--rk-line); background: none; color: var(--rk-dim); font: inherit; font-size: var(--rk-fs-sub); text-align: left; white-space: nowrap; cursor: pointer; }
+.ml-step > b { flex: none; width: 34px; text-align: center; font-weight: 400; }
+.ml-step > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ml-step > i { flex: none; font-style: normal; color: var(--rk-mute); }
+.ml-step:hover { background: var(--rk-hover); color: var(--rk-ink); }
+.ml-step.on { background: var(--rk-panel); color: var(--rk-ink); box-shadow: inset 4px 0 0 var(--rk-ink); }
+.ml-flip .ml-trail:not(.open) .ml-step.on { box-shadow: inset -4px 0 0 var(--rk-ink); }
+.ml-step.unread > b, .ml-step.unread > span { color: var(--ml-bar-t); }
+.ml-step.on > b, .ml-step.on > span { color: var(--rk-ink); }
+.ml-no { font-weight: 400; color: var(--rk-ink); margin-right: 4px; }
+/* one frame colour: title row, info mark and the number trail wear the colours of the top bar's unchosen tabs (rack.css .rl-bar .rl-tab); the mail shown is the chosen one, white */
+.ml-thread, .ml-write { --ml-bar: color-mix(in srgb, #fff 32%, var(--rk-brand, var(--rk-edge))); --ml-bar-t: var(--rk-brand-t, var(--rk-ink)); --ml-bar-l: color-mix(in srgb, #000 18%, transparent); }
+.ml-top { display: flex; align-items: stretch; background: var(--ml-bar); }
+.ml-mark { flex: none; width: 34px; padding: 0; display: flex; align-items: center; justify-content: center; border: 0; border-right: 1px solid var(--rk-line); background: var(--ml-bar); color: var(--rk-mute); cursor: pointer; }
+.ml-mark:hover { color: var(--rk-ink); background: var(--rk-line); }
+.ml-mark.on { color: var(--rk-ink); }
+.ml-top .ml-subject, .ml-mark.on { color: var(--ml-bar-t); }
+.ml-mark, .ml-step { color: color-mix(in srgb, var(--ml-bar-t) 70%, transparent); }
+.ml-step > i { color: color-mix(in srgb, var(--ml-bar-t) 50%, transparent); }
+.ml-mark, .ml-trail, .ml-step { border-color: var(--ml-bar-l); }
+.ml-mark:hover { background: var(--ml-bar-l); color: var(--ml-bar-t); }
+.ml-step:hover > i, .ml-step.on > i { color: var(--rk-mute); }
+/* ribbon off: the subject, then the mail; several mails keep their one-line heads to tell them apart */
+.ml-one .ml-msg-head { display: none; }
+/* the info rows slide open and shut: a grid row going 1fr <-> 0fr needs no measured height */
+.ml-fold { display: grid; grid-template-rows: 1fr; transition: grid-template-rows .2s ease, visibility .2s; }
+.ml-fold > div { min-height: 0; overflow: hidden; }
+.ml-bare .ml-fold { grid-template-rows: 0fr; visibility: hidden; }
+@media (prefers-reduced-motion: reduce) { .ml-fold { transition: none; } }
+.ml-thread .rl-fl, .ml-write .rl-fl { gap: 7px; background: var(--rk-b10); }
+.ml-thread .rl-fl > svg, .ml-write .rl-fl > svg { flex: none; opacity: .75; }
+.ml-top { border-bottom: 1px solid var(--rk-line); }
+.ml-thread .rl-rec { border-bottom: 1px solid var(--rk-line); overflow-wrap: anywhere; }
+.ml-thread .rl-fv .ml-tags { padding: 0; }
+/* the title row is a rack bar: the top bar's height, its controls the bar's control size; a long subject is cut (whole on hover) */
+.ml-top { box-sizing: border-box; height: var(--rk-bar); }
+.ml-top .ml-subject { padding: 0 12px; align-self: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* the buttons at the title row's end, drawn as on an editor bar (racklist .rl-acts): cells as high as the row, a line between, no box */
+.ml-top .ml-top-acts { flex: none; display: flex; align-items: stretch; border-left: 1px solid var(--ml-bar-l); }
+.ml-top .ml-top-acts > .rl-btn { height: auto; min-height: 0; margin: 0; border: 0; border-radius: 0; box-shadow: none; }
+.ml-top .ml-top-acts > .rl-btn:not(.rl-to) { border-left: 1px solid var(--ml-bar-l); padding: 0 8px; }
+.ml-top .ml-top-acts > .rl-to { width: 27px; border-right: 1px solid var(--ml-bar-l); background: none; color: var(--ml-bar-t); transform: none; }
+.ml-top .ml-top-acts > .rl-to > svg { opacity: 1; }
+.ml-top .ml-top-acts > .rl-to.rl-danger { background: color-mix(in srgb, var(--rk-danger) 16%, var(--rk-panel)); color: var(--rk-danger); }
+.ml-top .ml-top-acts > .rl-to:last-child { border-right: 0; }
+.ml-top .ml-top-acts > .rl-to:not(.rl-danger):hover:not(:disabled) { background: var(--ml-bar-l); }
+.ml-top .ml-top-acts > .rl-to.rl-danger:hover:not(:disabled) { filter: brightness(.93); }
+/* on the coloured row: words and word buttons take its ink */
+.ml-top .ml-top-acts > .rl-btn:not(.rl-to) { background: none; color: var(--ml-bar-t); }
+.ml-top .ml-top-acts > .rl-btn.rl-danger:not(.rl-to) { background: color-mix(in srgb, var(--rk-danger) 16%, var(--rk-panel)); color: var(--rk-danger); font-weight: 600; }
+/* the one thing to press on this row: a white cell with ink-black words, in either theme */
+.ml-top .ml-top-acts > .rl-to.ml-send { width: auto; padding: 0 26px; gap: 6px; background: #fff; color: #111827; font-weight: 600; }
+.ml-top .ml-top-acts > .rl-to.ml-send:hover:not(:disabled) { background: #e8eefc; color: #111827; }
+.ml-top .ml-top-acts > .rl-to:disabled { opacity: .45; }
+.ml-w-say { align-self: center; min-width: 0; max-width: 55%; padding: 0 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--rk-fs-sub); color: var(--ml-bar-t); }
+.ml-w-say.bad { font-weight: 600; }
+.ml-subject { font-weight: 400; flex: 1; min-width: 0; margin: 0; padding: 8px 12px; font-size: var(--rk-fs); color: var(--rk-ink); }
+.ml-msg { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.ml-msg-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.ml-msg-body > * { flex: none; }
+.ml-msg-head { display: flex; justify-content: space-between; gap: 10px; width: 100%; min-height: 30px; padding: 4px 12px; border: 0; background: var(--rk-gut); color: var(--rk-text); font: inherit; text-align: left; cursor: pointer; }
+.ml-msg-head { box-sizing: border-box; border-bottom: 1px solid var(--rk-line) !important; cursor: default !important; flex: none; }
+.ml-msg.unread .ml-who { color: var(--rk-ink); }
 .ml-when { color: var(--rk-dim); white-space: nowrap; }
-.ml-meta { padding: 6px 10px; color: var(--rk-dim); font-size: var(--fs-tiny, 12px); line-height: 1.5; overflow-wrap: anywhere; border-bottom: 1px solid var(--rk-line); }
+.ml-meta { padding: 6px 12px; color: var(--rk-dim); font-size: var(--rk-fs-sub); line-height: 1.5; overflow-wrap: anywhere; border-bottom: 1px solid var(--rk-line); }
 .ml-meta b { display: inline-block; min-width: 3.5em; font-weight: 400; color: var(--rk-mute); }
-.ml-note { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 10px; background: var(--rk-tab); border-bottom: 1px solid var(--rk-line); }
-.ml-frame { display: block; width: 100%; height: 62vh; border: 0; background: #fff; resize: vertical; }
-.ml-text { margin: 0; padding: 10px 12px; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--rk-sans); font-size: 14px; line-height: 1.55; }
-.ml-files { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 10px; border-top: 1px solid var(--rk-line); }
+.ml-note { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 12px; background: var(--rk-tab); border-bottom: 1px solid var(--rk-line); }
+.ml-msg-body > .ml-frame { display: block; width: 100%; flex: 1 1 0; min-height: 0; border: 0; background: #fff; }
+.ml-msg-body > .ml-text { flex: 1 1 0; min-height: 0; overflow: auto; margin: 0; padding: 10px 12px; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--rk-sans); font-size: var(--rk-fs); line-height: 1.55; }
+.ml-files { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 12px; border-top: 1px solid var(--rk-line); }
 .ml-note .rl-hint { color: var(--rk-tab-t); }
 .ml-file i { font-style: normal; margin-left: 4px; }
 /* a narrow window: an open conversation takes the list's place */
@@ -29,20 +103,45 @@
 }
 
 /* writing a mail */
-.ml-acts { display: flex; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--rk-line); }
-.ml-write { display: flex; flex-direction: column; gap: 6px; height: 100%; box-sizing: border-box; padding: 10px 12px; }
-.ml-w-row { display: flex; align-items: center; gap: 8px; }
-.ml-w-row > span:first-child { flex: none; width: 5.5em; color: var(--rk-dim); font-size: var(--fs-tiny, 12px); }
-.ml-w-row > .rl-in, .ml-w-row > .rl-seg { flex: 1 1 auto; min-width: 0; }
-.ml-w-text { flex: 1 1 auto; min-height: 180px; padding: 8px 10px; resize: none; font-family: var(--rk-sans); font-size: 14px; line-height: 1.55; }
-.ml-write .ml-files { border-top: 0; padding: 0; }
+.ml-acts { display: flex; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--rk-line); }
+.ml-write > .ml-top, .ml-write > .ml-fold, .ml-write > .ml-files { flex: none; }
+.ml-w-col { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; }
+.ml-w-col > .ml-fold, .ml-w-col > .ml-files { flex: none; }
+.ml-write { display: flex; flex-direction: column; height: 100%; box-sizing: border-box; padding: 0; }
+/* the written mail's fields: rows as an open mail's details, each closed by a line */
+.ml-write .rl-rec { flex: none; }
+.ml-write .rl-rec { border-bottom: 1px solid var(--rk-line); }
+/* address and subject: the whole cell is the box, as the body below is — no frame of its own */
+.ml-write .rl-fv.ml-full { padding: 0; align-items: stretch; flex-wrap: nowrap; }
+.ml-write .ml-fill { flex: 1 1 12ch; min-width: 12ch; min-height: 34px; box-sizing: border-box; padding: 0 12px; border: 0; border-radius: 0; outline: 0; box-shadow: none; background: none; color: var(--rk-ink); font: inherit; }
+.ml-people { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding-left: 12px; cursor: text; }
+.ml-people .ml-fill { padding: 0 8px 0 0; }
+.ml-write .rl-fv:not(.ml-full) { padding-block: 3px; }    /* the dropdown's row: as high as the others */
+.ml-chip { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; height: 26px; padding: 0 2px 0 10px; border: 1px solid var(--rk-edge); border-radius: 13px; background: var(--rk-panel); color: var(--rk-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: default; }
+.ml-chip.bad { border-color: var(--rk-danger); color: var(--rk-danger); }
+.ml-from { min-width: min(280px, 100%); }
+.ml-write .ml-files { display: flex; flex-wrap: wrap; gap: 6px; border-top: 0; }
+.ml-w-text { flex: 1 1 auto; min-height: 180px; padding: 10px 12px; resize: none; border: 0; border-radius: 0; box-shadow: none; outline: 0; font-family: var(--rk-sans); font-size: var(--rk-fs); line-height: 1.55; }
 .ml-w-file { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border: 1px solid var(--rk-line); background: var(--rk-gut); }
-.ml-w-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 32px; }
-.ml-w-sure { color: var(--rk-ink); font-weight: 600; }
-.ml-acts-top { padding: 0 0 8px; border-bottom: 0; flex-wrap: wrap; align-items: center; }
-.ml-tag { display: inline-block; margin-right: 3px; padding: 0 5px; border: 1px solid var(--rk-line, currentColor); font-size: var(--fs-small); font-weight: 400; line-height: 1.5; }
+.ml-w-sent { overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ml-acts-top { padding: 0 12px 8px; border-bottom: 0; flex-wrap: wrap; align-items: center; }
+.ml-tag { display: inline-flex; align-items: center; vertical-align: middle; margin-right: 3px; padding: 0 5px; border: 1px solid var(--rk-line, currentColor); font-size: var(--rk-fs-sub); font-weight: 400; line-height: 1.5; }
 
 /* read / unread, in the number cell: a closed envelope is still to read */
+/* the list's first column: star, read or not, one person or several, how long the talk, how many files */
+.ml-info { display: flex; align-items: center; height: 100%; padding: 0 4px; color: var(--rk-dim); }
+.ml-info > * { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 100%; font-style: normal; }
+/* every sign the same width, the counted ones too */
+.ml-info > .ml-in { position: relative; }
+/* the icon stands faded behind, the number in the middle of it */
+.ml-in[data-w] > svg { opacity: .35; }   /* one file, or a talk of two: no number, the icon is drawn like any sign */
+.ml-in > b { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--rk-ink); font: 400 var(--rk-fs-sub)/1 var(--rk-mono, monospace); }
+.ml-star { border: 0; background: none; padding: 0; cursor: pointer; color: var(--rk-mute); }
+.ml-star:hover { color: var(--rk-ink); }
+.ml-star.on { color: #e6a700; }
+.ml-info > .ml-new { color: #0ea5e9; }   /* unread: sky, filled, as the star is yellow */
+.ml-row.unread .ml-info { color: var(--rk-ink); }
+.rl-c:has(> .ml-info) { padding: 0; }
 .ml-env { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; border: 0; background: none; padding: 0; cursor: pointer; color: var(--rk-dim); }
 .rl-c:has(> .ml-env) { padding: 0; }
 .ml-row.unread .ml-env { color: var(--rk-ink); }
@@ -51,8 +150,42 @@
 .ml-frame.dark { filter: invert(1) hue-rotate(180deg); }
 
 /* tags on an open conversation, and the tags that are buttons (to pick one, to pick its colour) */
-.ml-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 0 0 8px; }
-.ml-tag-x { border: 0; background: none; color: inherit; padding: 0 0 0 4px; cursor: pointer; font: inherit; }
+.ml-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 0 12px 8px; }
 .ml-tag-pick { cursor: pointer; font-family: inherit; margin-right: 0; }
 .ml-tag-pick.on { outline: 2px solid var(--rk-ink); outline-offset: 1px; }
 .ml-wide { flex: 1; min-width: 12em; }
+/* a tag's ×: small, in the tag's own colour, level with its name */
+.ml-tag > .rl-x { width: 14px; height: 14px; margin-left: 3px; color: inherit; }
+.ml-tag > .rl-x > svg { width: 10px; height: 10px; }
+/* how many mails a conversation holds, beside who wrote last: a small box, so it is seen in the list */
+.ml-n { display: inline-block; margin-left: 5px; padding: 0 4px; border: 1px solid var(--rk-edge); background: var(--rk-gut); color: var(--rk-dim); font-style: normal; font-weight: 400; font-size: var(--rk-fs-sub); line-height: 1.35; }
+
+/* the earlier mail a reply carries along, folded behind "…" (the frame's own page draws the same for HTML mail) */
+.ml-q > summary { display: inline-block; list-style: none; cursor: pointer; margin: 2px 0; padding: 0 7px; border: 1px solid var(--rk-edge); border-radius: 3px; background: var(--rk-gut); color: var(--rk-dim); font: 700 var(--rk-fs-sub)/14px var(--rk-sans); }
+.ml-q > summary::-webkit-details-marker { display: none; }
+.ml-q[open] { color: var(--rk-dim); }
+/* answering (reply, reply all, forward): pale blue cells, as the bin's is pale red */
+.ml-top .ml-top-acts > .rl-to.ml-answer { background: color-mix(in srgb, var(--rk-cite-t) 16%, var(--rk-panel)); color: var(--rk-cite-t); }
+.ml-top .ml-top-acts > .rl-to.ml-answer:hover:not(:disabled) { background: color-mix(in srgb, var(--rk-cite-t) 28%, var(--rk-panel)); }
+
+/* who an address is: known by name, or a button to register it in authors */
+.ml-whos { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.ml-reg-on { display: inline-flex; vertical-align: middle; margin-left: 4px; padding: 3px; border: 0; background: none; color: inherit; cursor: pointer; opacity: .6; }
+.ml-reg-on:hover { opacity: 1; }
+.ml-reg { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 0; white-space: normal; cursor: default; }
+.ml-reg .rl-in { width: 140px; }
+/* note's person chip (rack.css .rl-auth) where mail shows who */
+.ml-names { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 4px; vertical-align: middle; }
+.rl-rec .ml-auth, .ml-auth { gap: 2px; }
+button.rl-auth { font: inherit; font-size: var(--rk-fs-sub); }
+.rl-rec button.rl-auth { font-size: var(--rk-fs); }
+.ml-name { border: 0; padding: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+.ml-chip.rl-me { border-color: var(--rk-me-l); background: var(--rk-me-bg); color: var(--rk-me); }
+.ml-nth { align-self: flex-start; font-size: .75em; line-height: 1; vertical-align: super; }
+.ml-rich-bar { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 10px; border-bottom: 1px solid var(--rk-line); }
+.ml-rich-bar .rl-btn { min-width: 30px; }
+.ml-rich { overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--rk-panel); color: var(--rk-ink); }
+.ml-rich ul, .ml-rich ol { margin: 0; padding-left: 24px; }
+.ml-rich.folded { flex: 0 1 auto; min-height: 120px; }
+.ml-quote { align-self: flex-start; margin: 4px 12px 10px; padding: 0 9px; border: 1px solid var(--rk-line); border-radius: 3px; background: var(--rk-panel); color: var(--rk-dim); font-weight: 700; line-height: 14px; cursor: pointer; }
+.ml-sig { width: 100%; max-width: 480px; height: auto; resize: vertical; font-family: var(--rk-sans); line-height: 1.5; }

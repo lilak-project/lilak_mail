@@ -1,8 +1,16 @@
 """mail backend — reading the host's copy of the mail, and sending (stage 3).
 
 Who may enter: the portal account named `admin` (MAIL_OWNER), and the one other manager
-account it names in the settings (none at first). Everyone else, managers included, gets
+account it names in the settings (none at first), who may do everything admin may, the settings
+included. Everyone else, managers included, gets
 403. (The portal has two roles, user and manager; "admin" is an account, not a role.)
+
+More than one mailbox: each further project of the service is one more backend with a mailbox of its
+own, under <accounts folder>/projects/<random id>/ — accounts, passwords, inbound key, mail DB,
+drafts, everything. The project folder holds only that id (`.mailbox`: a dot file, so portal sync
+leaves it on this host); a project deleted and made again under the same name gets an empty one.
+Such a mailbox has one owner, any portal account, named by MAIL_OWNER, who does not see into it by
+naming them; until then nobody enters. The first project (MAIL_FIRST, "mail") is as it always was.
 The mail DB lives outside the portal's data folder (MAIL_DATA_DIR), so portal sync and
 backups never carry it; each host fetches its own copy from the mail server.
 Reading never writes to the mail server. Sending hands a mail to the address's own SMTP
@@ -54,8 +62,29 @@ def locked():
 SHARED = Path(os.environ.get("PORTAL_PROJECT_DATA") or DATA / "shared").expanduser()
 DIST = Path(os.environ.get("MAIL_DIST_DIR", "./dist"))
 OWNER = os.environ.get("MAIL_OWNER") or "admin"
+PROJECT = os.environ.get("PORTAL_PROJECT") or ""
+OTHER = bool(PROJECT) and PROJECT != (os.environ.get("MAIL_FIRST") or "mail")
+
+
+def _box_id(folder):
+    """This project's mailbox id, made at its first start."""
+    f = folder / ".mailbox"
+    try:
+        with open(os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:
+            out.write(secrets.token_hex(8))
+    except FileExistsError:
+        pass
+    got = f.read_text().strip()
+    if not re.fullmatch(r"[0-9a-f]{16}", got):          # never a path out of the projects folder
+        raise RuntimeError("bad mailbox id")
+    return got
+
+
+if OTHER:                                     # everything this project has is in its own box
+    BOX = ACCOUNTS.parent / "projects" / _box_id(Path(os.environ["PORTAL_PROJECT_DATA"]))
+    ACCOUNTS, DATA, SHARED = BOX / "accounts.json", BOX / "data", BOX / "data" / "shared"
 EVERY = 120                                   # seconds between fetches
-DELAY = 10                                    # seconds a mail waits before it goes: time to call it back
+DELAY = 5                                     # seconds a mail waits before it goes: time to call it back
 # ponytail: a fetch every two minutes; hold an IDLE connection when two minutes is too slow.
 BOXES = {"inbox": ("all", "\\Inbox"), "sent": ("all", "\\Sent"), "all": ("all", None),
          "trash": ("trash", None), "junk": ("junk", None)}
@@ -101,24 +130,39 @@ def _audit(who, what):
         f.write(f"{_now()}\t{who}\t{what}\n")
 
 
-def _is(me, name):
+def _is(me, name, any_role=False):
     # a token another service asked for on someone's behalf (via) is not that person at the screen
-    return bool(name) and not me.get("via") and (me.get("role") or "").lower() == "manager" \
+    return bool(name) and not me.get("via") and (any_role or (me.get("role") or "").lower() == "manager") \
         and (me.get("username") or "") == name
 
 
+def _may(me):
+    # a further mailbox's owner need not be a portal manager: the portal's project grant lets them in
+    owner = _access().get("owner") if OTHER else OWNER
+    return _is(me, owner, OTHER) or _is(me, _access().get("manager"), OTHER)
+
+
+def _make_box():
+    """The box's folders, ours alone (mkdir's mode does not reach the parents it makes)."""
+    if OTHER and not locked():
+        for d in (BOX.parent, BOX, DATA):
+            d.mkdir(mode=0o700, parents=True, exist_ok=True)
+            d.chmod(0o700)
+
+
 def admin(me: dict = Depends(signed_in)) -> dict:
+    """The settings: the same two accounts, and open while the mail folder still waits for approval."""
     if locked():
         raise HTTPException(503, LOCKED_SAYS)
-    if not _is(me, OWNER):
-        raise HTTPException(403, f"{OWNER} 계정만 할 수 있습니다.")
+    if not _may(me):
+        raise HTTPException(403, "이 서비스는 정해진 계정만 들어갈 수 있습니다.")
     return me
 
 
 def allowed(me: dict = Depends(signed_in)) -> dict:
     if locked():
         raise HTTPException(503, LOCKED_SAYS)
-    if not (_is(me, OWNER) or _is(me, _access().get("manager"))):
+    if not _may(me):
         raise HTTPException(403, "이 서비스는 정해진 계정만 들어갈 수 있습니다.")
     got = reach_info(DATA, "메일 사본을 두는 폴더")
     if got["status"] != "approved":
@@ -180,8 +224,8 @@ def me_(me: dict = Depends(allowed)) -> dict:
         counts = dict(db.execute("SELECT f.role, count(m.id) FROM folder f LEFT JOIN message m "
                                  "ON m.account=f.account AND m.folder=f.name GROUP BY f.role"))
     return {"addresses": [a["user"].lower() for a in _accounts() if "@" in a.get("user", "")],
-            "admin": _is(me, OWNER), "manager": _access().get("manager") or "",
-            "status": STATUS, "counts": counts, "tagColors": _tag_colors(), "inbound": IN_KEY.is_file()}
+            "manager": _access().get("manager") or "",
+            "status": STATUS, "counts": counts, "tagColors": _tag_colors(), "inbound": IN_KEY.is_file(), "further": OTHER}
 
 
 @app.post("/api/sync")
@@ -379,14 +423,46 @@ def drop_account(name: str, me: dict = Depends(admin)) -> dict:
 def set_manager(body: dict = Body(...), me: dict = Depends(admin)) -> dict:
     """The one manager account that may enter besides admin ('' for none). Kept on this host only."""
     name = str(body.get("manager") or "").strip()
-    if len(name) > 80 or any(c.isspace() or c == "," for c in name):
+    if len(name) > 80 or "," in name or not name.isprintable():          # a name may hold spaces ("Gildong Hong")
         raise HTTPException(400, "계정 이름 하나만 적습니다.")
     DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
     was = _access().get("manager") or ""
-    with open(os.open(DATA / "access.json", os.O_WRONLY | os.O_TRUNC | os.O_CREAT, 0o600), "w") as f:
-        json.dump({"manager": name}, f)
+    _put(DATA / "access.json", {**_access(), "manager": name})
     _audit(me.get("username") or "", f"manager: '{was}' -> '{name}'")
     return {"manager": name}
+
+
+# ── who a further mailbox belongs to ─────────────────────────────────────────
+def host_owner(me: dict = Depends(signed_in)) -> dict:
+    """MAIL_OWNER, on a further mailbox: may name its owner, which shows them nothing of it."""
+    if locked():
+        raise HTTPException(503, LOCKED_SAYS)
+    if not OTHER or not _is(me, OWNER):
+        raise HTTPException(403, "이 서비스는 정해진 계정만 들어갈 수 있습니다.")
+    return me
+
+
+def _unused():
+    # once an account or a draft is in it the owner stays: renaming would hand one person's mail to another
+    return not ACCOUNTS.exists() and not any((SHARED / "drafts").glob("*.json"))
+
+
+@app.get("/api/owner")
+def owner_(_: dict = Depends(host_owner)) -> dict:
+    return {"project": PROJECT, "owner": _access().get("owner") or "", "free": _unused()}
+
+
+@app.put("/api/owner")
+def set_owner(body: dict = Body(...), me: dict = Depends(host_owner)) -> dict:
+    name = str(body.get("owner") or "").strip()
+    if len(name) > 80 or "," in name or not name.isprintable():          # a name may hold spaces ("Gildong Hong")
+        raise HTTPException(400, "계정 이름 하나만 적습니다.")
+    if not _unused():
+        raise HTTPException(409, "이미 쓰고 있는 메일함은 주인을 바꿀 수 없습니다. 프로젝트를 지우고 새로 만듭니다.")
+    _make_box()
+    _put(DATA / "access.json", {"owner": name})
+    _audit(me.get("username") or "", f"owner: '{name}'")
+    return {"project": PROJECT, "owner": name, "free": True}
 
 
 def _like(term):
@@ -422,18 +498,26 @@ def threads(box: str = "inbox", addr: str = "", q: str = "", before: str = "", l
             _: dict = Depends(allowed)) -> dict:
     where, p = _where(box, addr, q)
     limit = max(1, min(limit, 200))
+    # how long the conversation is, whichever box shows it: my answers count too (All Mail holds them)
+    whole = (lambda what, here: f"(SELECT {what} FROM message x JOIN folder f ON f.account=x.account AND f.name=x.folder "
+             f"AND f.role='all' WHERE x.account=m.account AND x.thread=m.thread)" if BOXES[box][0] == "all" else here)
+    whole = whole("count(*)", "count(*)") + ", " + whole("sum(x.has_attach)", "sum(m.has_attach)")
     # the columns beside max() are those of the newest mail of each thread (SQLite's rule)
     sql = (f"SELECT m.account, m.thread, count(*), max(m.internaldate), m.subject, m.sender, m.recipients, "
            f"substr(m.body_text, 1, 160), sum(m.flags NOT LIKE '%\\Seen%'), sum(m.has_attach), m.cc, m.labels, "
-           f"sum(m.flags LIKE '%\\Flagged%') "
+           f"sum(m.flags LIKE '%\\Flagged%'), {whole}, m.from_addr "
            f"FROM message m WHERE {where} GROUP BY m.account, m.thread "
            f"HAVING max(m.internaldate) < ? ORDER BY max(m.internaldate) DESC LIMIT ?")
     with _db() as db:
         rows = db.execute(sql, (*p, before or "9", limit + 1)).fetchall()
     mine, favs = set(_senders()), _favs()
     has = lambda line: any(a.lower() in mine for _n, a in getaddresses([line or ""]))   # noqa: E731
-    out = [{"account": r[0], "thread": r[1], "count": r[2], "date": r[3], "subject": r[4], "sender": r[5],
-            "recipients": r[6], "snippet": " ".join((r[7] or "").split()), "unread": r[8], "attach": bool(r[9]),
+    # for one person only: To and Cc name a single address, and it is mine or the mail is mine (not a list's address)
+    def solo(r):
+        to = [a.lower() for _n, a in getaddresses([r[6] or "", r[10] or ""]) if a]
+        return len(to) == 1 and (to[0] in mine or (r[15] or "").lower() in mine)
+    out = [{"account": r[0], "thread": r[1], "count": r[13], "date": r[3], "subject": r[4], "sender": r[5],
+            "recipients": r[6], "cc": r[10], "snippet": " ".join((r[7] or "").split()), "unread": r[8], "attach": bool(r[9]), "files": r[14] or 0, "solo": solo(r),
             # how the newest mail reached me: named in To, in Cc, or neither (a list, a hidden copy, a forward)
             "star": bool(r[12]), "fav": (r[0], r[1]) in favs,
             "kind": "to" if has(r[6]) else "cc" if has(r[10]) else "",
@@ -473,6 +557,7 @@ def message(mid: int, images: int = 0, _: dict = Depends(allowed)) -> dict:
     if htm is not None:
         page, _text, blocked = mailparse.clean_html(htm, bool(images), files)
     return {"text": None if page else (text or ""), "html": page, "blocked": blocked,
+            "parts": None if page else mailparse.fold_text(text or ""),
             "files": [{k: f[k] for k in ("n", "name", "type", "size")} for f in files
                       if not (f["cid"] and f["type"].startswith("image/") and page)]}
 
@@ -532,7 +617,10 @@ def compose(mid: int = 0, mode: str = "new", _: dict = Depends(allowed)) -> dict
     mine = list(_senders())
     out = {"from": mine[0] if mine else "", "to": "", "cc": "", "subject": "", "text": "", "reply_to": 0,
            "forward_of": 0, "files": []}
+    sigs = _signatures()
+    sig = lambda a: f"\n\n-- \n{sigs[a]}" if sigs.get(a) else ""   # noqa: E731
     if not mid or mode not in ("reply", "all", "forward"):
+        out["text"] = sig(out["from"])
         return out
     with _db() as db:
         row = db.execute("SELECT raw, from_addr, rcpt FROM message WHERE id=?", (mid,)).fetchone()
@@ -554,7 +642,7 @@ def compose(mid: int = 0, mode: str = "new", _: dict = Depends(allowed)) -> dict
         out.update(forward_of=mid, subject=subject if subject.lower().startswith(("fwd:", "fw:")) else f"Fwd: {subject}",
                    files=[{k: f[k] for k in ("n", "name", "size")} for f in files
                           if not (f["cid"] and f["type"].startswith("image/"))],
-                   text="\n\n---------- 전달된 메일 ----------\n" + "".join(
+                   text=sig(out["from"]) + "\n\n---------- 전달된 메일 ----------\n" + "".join(
                        f"{label}: {head(h)}\n" for label, h in (("보낸이", "From"), ("날짜", "Date"), ("제목", "Subject"), ("받는이", "To"), ("참조", "Cc")) if head(h))
                    + "\n" + (text or ""))
         return out
@@ -570,7 +658,7 @@ def compose(mid: int = 0, mode: str = "new", _: dict = Depends(allowed)) -> dict
     quoted = "\n".join("> " + line for line in body.splitlines())
     out.update(reply_to=mid, to=_line(to), cc=_line(cc),
                subject=subject if subject.lower().startswith("re:") else f"Re: {subject}",
-               text="\n\n" + ", ".join(x for x in (head("Date"), head("From")) if x) + f":\n{quoted}\n")
+               text=sig(out["from"]) + "\n\n" + ", ".join(x for x in (head("Date"), head("From")) if x) + f":\n{quoted}\n")
     return out
 
 
@@ -581,7 +669,7 @@ def _go(oid):
         db.commit()
         if not took:                            # called back meanwhile, or already taken
             return
-        name, rcpt, raw, kept = db.execute("SELECT account, rcpt, raw, kept FROM outbox WHERE id=?", (oid,)).fetchone()
+        name, rcpt, raw, kept, who = db.execute("SELECT account, rcpt, raw, kept, who FROM outbox WHERE id=?", (oid,)).fetchone()
     accts = _accounts()
     acct = next((a for a in accts if a.get("name") == name), None)
     state, err = "sent", None
@@ -606,6 +694,8 @@ def _go(oid):
         db.execute("UPDATE outbox SET state=?, error=?, raw=CASE WHEN ?='sent' THEN x'' ELSE raw END, "
                    "kept=CASE WHEN ?='sent' THEN x'' ELSE kept END WHERE id=?", (state, err, state, state, oid))
         db.commit()
+    if state == "sent" and str(who).startswith("mcp:") and "#" in str(who):   # an agent's: no screen is there to tidy
+        _draft_file(who.rsplit("#", 1)[1]).unlink(missing_ok=True)
     _audit("-", f"send #{oid} {state} {err or ''}".rstrip())
     WAKE.set()                                  # fetch, so the copy in Sent shows up
 
@@ -651,7 +741,8 @@ def send_mail(body: dict = Body(...), me: dict = Depends(allowed)) -> dict:
                         want = {int(n) for n in body.get("forward_files") or []}
                         files += [f for f in mailparse.contents(old)[2] if f["n"] in want]
         raw, rcpt, kept = send.build((name, acct["user"]), to, cc, bcc, str(body.get("subject") or ""),
-                                     str(body.get("text") or ""), files, reply)
+                                     str(body.get("text") or ""), files, reply,
+                                     mailparse.outgoing(body.get("html")))
     except (ValueError, TypeError) as e:
         raise HTTPException(400, str(e) or "보낼 수 없는 내용입니다.") from None
     with _db() as db:
@@ -682,6 +773,107 @@ def call_back(oid: int, me: dict = Depends(allowed)) -> dict:
     if done:
         _audit(me.get("username"), f"send #{oid} cancelled")
     return {"cancelled": bool(done)}
+
+
+# ── an agent sending (MCP) ───────────────────────────────────────────────────
+# Mail is text anybody can send us, and it may ask a reading agent to send something on. So an agent sends
+# only when a person switched it on here, only a draft, only to addresses already written to, a few an hour.
+MCP_HOURLY = 5
+# ponytail: one lock in this one process (uvicorn runs one worker): "not sent yet, under five" and the outbox row
+# that says so happen as one step. More workers would need the database to hold it.
+_MCP_ONE = threading.Lock()
+
+
+def _mcp_send_on():
+    return (DATA / "mcp-send").is_file()
+
+
+def _mcp_unattended():                      # sends drafts nobody has opened yet
+    return _mcp_send_on() and (DATA / "mcp-unattended").is_file()
+
+
+@app.get("/api/mcp-send")
+def mcp_send_(_: dict = Depends(admin)) -> dict:
+    return {"on": _mcp_send_on(), "unattended": _mcp_unattended()}
+
+
+@app.put("/api/mcp-send")
+def set_mcp_send(body: dict = Body(...), me: dict = Depends(admin)) -> dict:
+    for key, name in (("on", "mcp-send"), ("unattended", "mcp-unattended")):
+        if key not in body:
+            continue
+        if body[key]:
+            _put(DATA / name, True)
+        else:
+            (DATA / name).unlink(missing_ok=True)
+        _audit(me.get("username"), f"{name} {'on' if body[key] else 'off'}")
+    if not _mcp_send_on():                  # switched on again it asks for opened drafts first
+        (DATA / "mcp-unattended").unlink(missing_ok=True)
+    return mcp_send_(me)
+
+
+def _written_to():
+    """Who the mails in Sent went to, and our own addresses. The From line alone proves nothing: anyone can
+    send us a mail "from" us, and its recipients must not become people an agent may write to."""
+    mine = list(_senders())
+    with _db() as db:
+        rows = db.execute(f"SELECT recipients, cc FROM message WHERE from_addr IN ({','.join('?' * len(mine))}) "
+                          "AND EXISTS (SELECT 1 FROM json_each(labels) WHERE value=?)", [*mine, "\\Sent"]).fetchall()
+    return {a.lower() for r in rows for _n, a in getaddresses([r[0] or "", r[1] or ""])} | set(mine)
+
+
+@app.post("/api/mcp-send/{did}", status_code=202)
+def mcp_send(did: str, me: dict = Depends(allowed)) -> dict:
+    if not _mcp_send_on():
+        raise HTTPException(403, "에이전트 보내기가 꺼져 있습니다. 주인이 메일 설정에서 켭니다.")
+    with _MCP_ONE:
+        d = draft(did, me)
+        if not d.get("by"):                     # mail_draft signs what it makes; a person's own draft is theirs to send
+            raise HTTPException(403, "에이전트가 만든 임시저장만 보냅니다. 나머지는 주인이 화면에서 보냅니다.")
+        if not _mcp_unattended() and not json.loads(_draft_file(did).read_text()).get("seen"):
+            raise HTTPException(403, "주인이 화면에서 아직 열어 보지 않은 임시저장입니다. 한 번 열어 본 뒤에 보냅니다.")
+        with _db() as db:                       # one draft goes once: not again while it waits, or if it may have gone
+            if db.execute("SELECT 1 FROM outbox WHERE who LIKE ? AND state IN ('queued','sending','sent','unknown')",
+                          (f"mcp:%#{did}",)).fetchone():
+                raise HTTPException(409, "이 임시저장은 이미 보냈거나 보내는 중입니다.")
+        try:
+            rcpt = [a.lower() for k in ("to", "cc", "bcc") for _n, a in send.addrs(str(d.get(k) or ""))]
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        new = sorted(set(rcpt) - _written_to())
+        if new:
+            raise HTTPException(403, f"한 번도 보낸 적 없는 주소가 있습니다({len(new)}개). 임시보관함에 두었으니 주인이 화면에서 보냅니다.")
+        with _db() as db:
+            lately = db.execute("SELECT count(*) FROM outbox WHERE who LIKE 'mcp:%' AND state!='cancelled' AND send_at>?",
+                                (time.time() - 3600,)).fetchone()[0]
+        if lately >= MCP_HOURLY:
+            raise HTTPException(429, f"에이전트 보내기는 한 시간에 {MCP_HOURLY}통까지입니다.")
+        # files travel as the screen would send them: our own, and the ticked ones of a forwarded mail
+        return send_mail({**d, "files": d.get("own") or [], "forward_files": d.get("keep") or []},
+                         {"username": f"mcp:{d['by']}#{did}"})
+
+
+# ── signatures: one a sending address, travelling with the drafts ─────────────
+
+def _signatures() -> dict:
+    try:
+        got = json.loads((SHARED / "signatures.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return {str(k): str(v) for k, v in got.items() if v} if isinstance(got, dict) else {}
+
+
+@app.get("/api/signatures")
+def signatures(_: dict = Depends(allowed)) -> dict:
+    return _signatures()
+
+
+@app.put("/api/signatures")
+def set_signatures(body: dict = Body(...), _: dict = Depends(allowed)) -> dict:
+    """{address: text}; an empty text takes that one away."""
+    got = {**_signatures(), **{str(k).lower(): str(v).replace("\r", "").strip()[:2000] for k, v in body.items()}}
+    _put(SHARED / "signatures.json", {k: v for k, v in got.items() if v})
+    return _signatures()
 
 
 # ── favourites: kept here only ───────────────────────────────────────────────
@@ -738,6 +930,55 @@ def fav(body: dict = Body(...), me: dict = Depends(allowed)) -> dict:
     return {"fav": bool(body.get("on"))}
 
 
+# ── links to the records of other services (racklist linked.js) ──────────────
+# A conversation is one record, its id "account:thread". The links are ours to keep, a small file each.
+
+def _linked_at(rid):
+    """(account, thread, the file) of an id that names a conversation here."""
+    account, _sep, thread = str(rid or "").partition(":")
+    with _db() as db:
+        there = db.execute("SELECT 1 FROM message WHERE account=? AND thread=? LIMIT 1", (account, thread)).fetchone()
+    if not there:
+        raise HTTPException(404, "그런 대화가 없습니다.")
+    return account, thread, SHARED / "linked" / (hashlib.sha1(f"{account}\0{thread}".encode()).hexdigest()[:16] + ".json")
+
+
+@app.get("/api/linkable")
+def linkable(q: str = "", _: dict = Depends(allowed)) -> dict:
+    """Conversations another service may link to, the newest first; searched as the list is."""
+    where, p = _where("all", "", q)
+    with _db() as db:
+        rows = db.execute(f"SELECT m.account, m.thread, max(m.internaldate), m.subject FROM message m WHERE {where} "
+                          "GROUP BY m.account, m.thread ORDER BY max(m.internaldate) DESC LIMIT 40", p).fetchall()
+    return {"items": [{"id": f"{r[0]}:{r[1]}", "label": r[3] or "(제목 없음)", "date": r[2]} for r in rows]}
+
+
+@app.get("/api/linked")
+def linked(id: str = "", _: dict = Depends(allowed)) -> dict:
+    f = _linked_at(id)[2]
+    try:
+        return {"linked": json.loads(f.read_text())["linked"]}
+    except (OSError, ValueError, KeyError):
+        return {"linked": []}
+
+
+@app.put("/api/linked")
+def put_linked(body: dict = Body(...), _: dict = Depends(allowed)) -> dict:
+    """The whole list, replaced."""
+    account, thread, f = _linked_at(body.get("id"))
+    got = body.get("linked")
+    if not isinstance(got, list) or len(got) > 200 or not all(isinstance(x, dict) for x in got):
+        raise HTTPException(400, "연결 목록이 맞지 않습니다.")
+    links = [{k: str(x.get(k) or "")[:500] for k in ("svc", "proj", "id", "label")} for x in got]
+    if not all(x["svc"] and x["id"] for x in links):
+        raise HTTPException(400, "연결 목록이 맞지 않습니다.")
+    if links:
+        _put(f, {"account": account, "thread": thread, "linked": links})
+    else:
+        f.unlink(missing_ok=True)
+    return {"linked": links}
+
+
 # ── read marks, archive, trash ───────────────────────────────────────────────
 
 def _label_name(v) -> str:
@@ -748,6 +989,40 @@ def _label_name(v) -> str:
             or name.split("/")[0].lower() in ("[gmail]", "[google mail]", "inbox")):     # Gmail's own folders
         raise HTTPException(400, "태그 이름이 맞지 않습니다.")
     return name
+
+
+@app.get("/api/addresses")
+def addresses_(q: str = "", _: dict = Depends(allowed)) -> dict:
+    """Who has been written to or heard from, matching what is being typed: for the address fields.
+    Those we wrote to count most; junk and trash do not count at all.
+    ponytail: read from the newest 3000 matching mails at each keystroke; an address table if that gets slow."""
+    q = unicodedata.normalize("NFC", q).strip()
+    if not q:
+        return {"addresses": []}
+    with _db() as db:
+        mine = {a.get("user", "").lower() for a in _accounts()}
+        rows = db.execute(
+            "SELECT m.sender, m.recipients, m.cc, m.from_addr FROM message m "
+            "LEFT JOIN folder f ON f.account=m.account AND f.name=m.folder "
+            "WHERE coalesce(f.role,'') NOT IN ('junk','trash') AND (" +
+            " OR ".join(f"m.{c} LIKE ? ESCAPE '\\'" for c in ("sender", "recipients", "cc")) +
+            ") ORDER BY m.internaldate DESC LIMIT 3000", [_like(q)] * 3).fetchall()
+    found, need = {}, q.lower()
+    for sender, to, cc, from_addr in rows:
+        weight = 5 if (from_addr or "") in mine else 1
+        for name, addr in getaddresses([sender or "", to or "", cc or ""]):
+            key = addr.lower()
+            if "@" not in key or key in mine or need not in f"{name} {key}".lower():
+                continue
+            had = found.setdefault(key, [0, "", addr])
+            had[0] += weight
+            had[1] = had[1] or re.sub(r'["<>;\s]+', " ", name).strip()       # the newest name it went by
+    out = []
+    for _n, name, addr in sorted(found.values(), key=lambda v: -v[0])[:8]:
+        if re.search(r"[^\w \-]", name):
+            name = f'"{name}"'
+        out.append(f"{name} <{addr}>" if name and name.strip('"').lower() != addr.lower() else addr)
+    return {"addresses": out}
 
 
 @app.get("/api/labels")
@@ -849,7 +1124,7 @@ def mark(body: dict = Body(...), me: dict = Depends(allowed)) -> dict:
 
 # ── drafts ───────────────────────────────────────────────────────────────────
 # Ours alone (not Gmail's Drafts): one file each in SHARED/drafts, so portal sync carries them.
-DRAFT_KEYS = ("from", "to", "cc", "bcc", "subject", "text", "reply_to", "forward_of", "files", "keep", "own", "by")
+DRAFT_KEYS = ("from", "to", "cc", "bcc", "subject", "text", "html", "reply_to", "forward_of", "files", "keep", "own", "by")
 DRAFT_ID = re.compile(r"[0-9a-z]{1,16}")
 
 
@@ -861,6 +1136,8 @@ def _draft_file(did):
 
 def _draft_body(body):
     data = {k: body[k] for k in DRAFT_KEYS if k in body}
+    if data.get("html"):                    # the editor draws it in our own page: only its own kind of tags
+        data["html"] = mailparse.outgoing(data["html"])
     if len(json.dumps(data, ensure_ascii=False)) > 34 << 20:
         raise HTTPException(413, "임시저장하기에 너무 큽니다.")
     return data
@@ -872,7 +1149,8 @@ def drafts(_: dict = Depends(allowed)) -> dict:
     for rec in _records("drafts"):
         d = rec.get("data") or {}
         out.append({"id": rec.get("id"), "date": rec.get("updatedAt") or rec.get("updated") or "", "who": rec.get("who"), "by": d.get("by") or "", "to": d.get("to") or "",
-                    "subject": d.get("subject") or "", "snippet": " ".join(str(d.get("text") or "").split())[:160],
+                    "subject": d.get("subject") or "", "reply_to": d.get("reply_to") or 0, "forward_of": d.get("forward_of") or 0,
+                    "snippet": " ".join(str(d.get("text") or "").split())[:160],
                     "attach": bool(d.get("own") or d.get("keep"))})
     return {"drafts": sorted(out, key=lambda x: x["date"], reverse=True)}
 
@@ -880,26 +1158,44 @@ def drafts(_: dict = Depends(allowed)) -> dict:
 @app.get("/api/drafts/{did}")
 def draft(did: str, _: dict = Depends(allowed)) -> dict:
     try:
-        return json.loads(_draft_file(did).read_text())["data"]
+        data = json.loads(_draft_file(did).read_text())["data"]
+        if data.get("html"):                # the file may have come by sync: cleaned again on the way out
+            data["html"] = mailparse.outgoing(data["html"])
+        return data
     except (OSError, ValueError, KeyError):
         raise HTTPException(404, "그 임시저장이 없습니다.") from None
 
 
 @app.put("/api/drafts/{did}")
-def save_draft(did: str, body: dict = Body(...), me: dict = Depends(allowed)) -> dict:
+def save_draft(did: str, body: dict = Body(...), via: str = "", me: dict = Depends(allowed)) -> dict:
     """Save a mail being written. did 0 makes a new one."""
     data = _draft_body(body)
-    who = me.get("username")
+    who, seen = me.get("username"), False
     if did == "0":
         did = secrets.token_hex(6)          # not a counter: two hosts make drafts without asking each other
     else:
         try:
-            who = json.loads(_draft_file(did).read_text()).get("who")
+            old = json.loads(_draft_file(did).read_text())
+            who, seen = old.get("who"), bool(old.get("seen")) and not via   # rewritten by an agent: unopened again
         except (OSError, ValueError):
             raise HTTPException(404, "그 임시저장이 없습니다.") from None
     # updatedAt is what portal sync reads when both hosts changed the same draft: the later one stays
-    _put(_draft_file(did), {"id": did, "updatedAt": _now(), "who": who, "data": data})
+    _put(_draft_file(did), {"id": did, "updatedAt": _now(), "who": who, "data": data, **({"seen": True} if seen else {})})
     return {"id": did}
+
+
+@app.post("/api/drafts/{did}/seen")
+def seen_draft(did: str, via: str = "", _: dict = Depends(allowed)) -> dict:
+    """The screen says a person has this draft open: what mail_send asks for unless sending unattended."""
+    if via:
+        raise HTTPException(403, "화면에서만 표시합니다.")
+    try:
+        rec = json.loads(_draft_file(did).read_text())
+    except (OSError, ValueError):
+        raise HTTPException(404, "그 임시저장이 없습니다.") from None
+    if not rec.get("seen"):
+        _put(_draft_file(did), {**rec, "seen": True})       # updatedAt stays: opening is not a change
+    return {"seen": True}
 
 
 @app.delete("/api/drafts/{did}")
@@ -912,6 +1208,7 @@ def drop_draft(did: str, _: dict = Depends(allowed)) -> dict:
 
 def move_out():
     """Once, for a file from before: drafts and favourites leave the mail DB for SHARED."""
+    _make_box()
     with _db() as db:
         have = {n for (n,) in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('draft','fav')")}
         if "draft" in have:

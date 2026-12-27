@@ -7,14 +7,21 @@
  * (no scripts, no same-origin). Images load only after the reader presses the button.
  */
 import './strings.js'
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore, useMemo } from 'react'
 import { tr } from 'lilak-ui/i18n.jsx'
 import { Icon as KitIcon } from 'lilak-ui'
-import { RackTable, RackRow, RackTabs, RackBar, BarIcon, FootFind, useFindKey, RackMenu, RackRail, MenuRow, useRackMenu, useEditorPanes, usePaneSplit, RackPaneStrip, RackPaneTools, paneLayout, paneStyles, FULL, PORTAL_BASE, authHeaders, brandStyle, useColumnWidths } from 'racklist'
+import Select, { Combo } from 'lilak-ui/components/Select.jsx'
+import { frameKeys, useFacetFilter, FacetRows, FilteredRows, bumpSort, asSorts, bySome, RackTable, RackRow, RackTabs, RackBar, BarIcon, FootFind, useFindKey, useRackKeys, useAltKeys, colInUse, RackMenu, RackRail, MenuRow, useRackMenu, useEditorPanes, usePaneSplit, RackPaneStrip, RackPaneTools, RackReopen, paneLayout, paneStyles, FULL, LEFT, SettingCard, RackSwitch, RackField, McpRoute, PORTAL_BASE, authHeaders, brandStyle, useColumnWidths, IconButton, meClass, useMe, RackLinks, RackFrame, serviceColor, takeOpenRequest } from 'racklist'
 import { useMenuGroups } from 'racklist/menu.jsx'
+import { IC, IC_ROW } from 'racklist/iconsize.js'
 import { useTabSpread } from 'racklist/panes.jsx'
-import { load as stored, save as store } from 'racklist/portal.js'
+import { keepAlive, load as stored, onShownAgain, save as store } from 'racklist/portal.js'
 import { RackSkeleton } from 'racklist/table.jsx'
+import { RackX, Ico } from 'racklist/iconbutton.jsx'
+import { emailOf, loadPeople, namesakes, openPerson, opener, personOf, register, usePeople } from './people.js'
+import { fitText } from './fit.js'
+
+const WRITE_ICON = { reply: 'reply', all: 'arrow-bend-double-up-left', forward: 'arrow-bend-up-right' }
 
 const BOXES = ['inbox', 'sent', 'drafts', 'all', 'trash', 'junk']
 
@@ -35,7 +42,8 @@ function when(iso, full) {
   if (full) return `${day} ${time}`
   return day === when(new Date().toISOString(), true).slice(0, 10) ? time : day
 }
-const nameOf = (who) => (String(who || '').replace(/<[^<>]*>/g, '').replace(/"/g, '').trim() || String(who || ''))
+const headerName = (who) => String(who || '').replace(/<[^<>]*>/g, '').replace(/"/g, '').trim()
+const nameOf = (who) => personOf(who)?.label || headerName(who) || String(who || '')
 const size = (n) => (n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`)
 
 // Dark theme, followed live (racklist/theme.js sets it on <html>).
@@ -47,13 +55,94 @@ const isDark = () => root.dataset.lilakTheme === 'dark'
 // ponytail: CSS background pictures stay turned over; a real dark stylesheet per mail if that bothers.
 const DARK_IMG = '<style>img,video,svg image{filter:invert(1) hue-rotate(180deg)}</style></head>'
 
-function Message({ m, open, onToggle, onWrite }) {
+// a field's name in the info rows: its sign, then the word
+const Label = ({ icon, n, children }) => <div className="rl-fl"><KitIcon name={icon} size={IC_ROW} />{children}{n > 1 && <span className="rl-hint">{n}</span>}</div>
+
+const Nth = ({ p }) => (p.nth ? <sup className="ml-nth">{p.nth}</sup> : null)
+/* Someone authors knows wears note's person chip; anyone else is what the mail says. */
+const Person = ({ who, plain }) => {      // plain: inside a button of its own, where the chip is only shown
+  const p = personOf(who)
+  const mine = meClass([p && { id: p.id }, emailOf(who)].filter(Boolean))      // my own name, in my colour (authors: "나로 지정")
+  if (!p) return mine ? <span className="rl-me">{nameOf(who)}</span> : nameOf(who)
+  const chip = { className: `rl-auth${p.shared ? ' rl-shared' : ''}${mine}`, title: emailOf(who) }
+  return plain ? <span {...chip}>{p.label}<Nth p={p} /></span>
+    : <button type="button" {...chip} onClick={(e) => { e.stopPropagation(); openPerson(p) }}>{p.label}<Nth p={p} /></button>
+}
+// a comma after a bare name (a chip has its own edge)
+const People_ = ({ line }) => {
+  const all = pieces(line)
+  return (
+    <span className="ml-names">
+      {all.map((w, i) => <Fragment key={`${w}${i}`}>{i > 0 && !personOf(all[i - 1]) && ', '}<Person who={w} /></Fragment>)}
+    </span>
+  )
+}
+// in a column: the first one, how many more were sent to, and how many in Cc
+const Short = ({ to, cc }) => {
+  const [a, c] = [pieces(to), pieces(cc)]
+  const tip = [[tr('ml_to'), a], [tr('ml_cc'), c]].filter(([, l]) => l.length).map(([k, l]) => `${k}: ${l.map(nameOf).join(', ')}`).join('\n')
+  return (
+    <span className="ml-names" title={a.length + c.length > 1 ? tip : undefined}>
+      {a.length > 0 && <Person who={a[0]} />}
+      {a.length + c.length > 1 && <span>+{a.length > 1 ? a.length - 1 : ''}{c.length > 0 && `(${c.length})`}</span>}
+    </span>
+  )
+}
+
+/* An address not in authors yet: its name, a nickname and a short affiliation, and it is one of them. */
+function Register({ who, onDone }) {
+  const { doc } = usePeople()
+  const email = emailOf(who)
+  const shown = headerName(who)
+  const [f, setF] = useState({ name: shown.includes('@') ? '' : shown, nick: '', affil: '', kind: '' })
+  const [say, setSay] = useState('')
+  const set = (k) => (e) => setF({ ...f, [k]: e.target.value })
+  const same = namesakes(doc, f.name, f.kind === 'shared')
+  const save = () => {
+    if (!f.name.trim()) { setSay(tr('ml_reg_need')); return }
+    setSay(tr('ml_loading'))
+    register({ email, ...f }).then(onDone, (e) => setSay(tr('ml_failed', e.message)))
+  }
+  const keys = (e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) save(); if (e.key === 'Escape') { e.stopPropagation(); onDone() } }
+  return (
+    <div className="ml-reg" onKeyDown={keys}>
+      <b>{email}</b>
+      {[['', 'ml_reg_person'], ['shared', 'ml_reg_shared']].map(([v, k]) => (
+        <button key={k} type="button" className={`rl-btn${f.kind === v ? ' on' : ''}`} aria-pressed={f.kind === v} onClick={() => setF({ ...f, kind: v })}>{tr(k)}</button>
+      ))}
+      <input className="rl-in" autoFocus aria-label={tr('ml_reg_name')} placeholder={tr('ml_reg_name')} value={f.name} onChange={set('name')} />
+      <input className="rl-in" aria-label={tr('ml_reg_nick')} placeholder={tr('ml_reg_nick')} value={f.nick} onChange={set('nick')} />
+      <Combo className="rl-in" aria-label={tr('ml_reg_affil')} placeholder={tr('ml_reg_affil')} value={f.affil}
+        options={(doc?.affiliations || []).map((x) => x.name).filter(Boolean)} onChange={(v) => setF({ ...f, affil: v })} />
+      <button type="button" className="rl-btn" onClick={save}>{tr(same.length === 1 ? 'ml_reg_add' : 'ml_reg_save')}</button>
+      <button type="button" className="rl-btn" onClick={onDone}>{tr('ml_reg_cancel')}</button>
+      {(say || same.length === 1) && <span className="rl-hint">{say || tr('ml_reg_same')}</span>}
+    </div>
+  )
+}
+
+/* A mail's address line: who is known by their name here, who is not with a button to make them known. */
+function Who({ line }) {
+  const { doc } = usePeople()
+  const [open, setOpen] = useState('')
+  return (
+    <div className="rl-fv ml-whos">
+      {pieces(line).map((w, i, all) => (
+        <span key={`${w}${i}`} title={w}>{personOf(w) ? <Person who={w} /> : w}
+          {doc && !personOf(w) && emailOf(w) && <button type="button" className="ml-reg-on" title={tr('ml_reg')} aria-label={tr('ml_reg')}
+            onClick={() => setOpen(w)}><KitIcon name="plus" size={IC} /></button>}{!personOf(w) && i < all.length - 1 && ','}</span>
+      ))}
+      {open && <Register who={open} onDone={() => setOpen('')} />}
+    </div>
+  )
+}
+
+function Message({ m, n, of, one }) {
   const dark = useSyncExternalStore(watchDark, isDark)
   const [body, setBody] = useState(null)
-  const [images, setImages] = useState(false)
+  const [images, setImages] = useState(() => !!localStorage.getItem('mail.images'))   // Settings: show them without asking
   const [err, setErr] = useState('')
   useEffect(() => {
-    if (!open) return undefined
     let live = true
     getJson(`message/${m.id}?images=${images ? 1 : 0}`).then((b) => live && setBody(b), (e) => live && setErr(tr('ml_failed', e.message)))
     return () => { live = false }
@@ -69,36 +158,39 @@ function Message({ m, open, onToggle, onWrite }) {
     } catch { setErr(tr('ml_save_failed')) }
   }
   return (
-    <article className={`ml-msg${open ? ' open' : ''}${m.unread ? ' unread' : ''}`}>
-      <button type="button" className="ml-msg-head" aria-expanded={open} onClick={onToggle}>
-        <span className="ml-who">{nameOf(m.sender)}</span>
+    <article className="ml-msg">
+      <div className="ml-msg-head">
+        <span className="ml-who"><b className="ml-no">{n}/{of}</b> <Person who={m.sender} /></span>
         <span className="ml-when">{when(m.date, true)}</span>
-      </button>
-      {open && (
+      </div>
+      {(
         <div className="ml-msg-body">
-          <div className="ml-meta">
-            <div><b>{tr('ml_c_who')}</b> {m.sender}</div>
-            <div><b>{tr('ml_to')}</b> {m.recipients}</div>
-            {m.cc && <div><b>{tr('ml_cc')}</b> {m.cc}</div>}
-          </div>
-          <div className="ml-acts">
-            {['reply', 'all', 'forward'].map((mode) => (
-              <button key={mode} type="button" className="rl-btn" onClick={() => onWrite(m.id, mode)}>{tr(`ml_w_${mode}`)}</button>
-            ))}
-          </div>
+          {/* as a rack record (rack.css .rl-rec): a name, then what it is */}
+          <div className="ml-fold"><div><div className="rl-rec">
+            <Label icon="send">{tr('ml_c_who')}</Label><Who line={m.sender} />
+            <Label icon="envelope-simple" n={pieces(m.recipients).length}>{tr('ml_to')}</Label><Who line={m.recipients} />
+            {m.cc && <><Label icon="users" n={pieces(m.cc).length}>{tr('ml_cc')}</Label><Who line={m.cc} /></>}
+            {one && <><Label icon="calendar">{tr('ml_c_date')}</Label><div className="rl-fv">{when(m.date, true)}</div></>}
+          </div></div></div>
           {err && <p className="rl-msg rl-bad">{err}</p>}
           {!body && !err && <p className="rl-msg">{tr('ml_loading')}</p>}
           {body && body.blocked > 0 && !images && (
             <div className="ml-note">
-              <button type="button" className="rl-btn" onClick={() => setImages(true)}>{tr('ml_show_images', body.blocked)}</button>
+              <button type="button" className="rl-btn" title={tr('ml_images_hint')} onClick={() => setImages(true)}>{tr('ml_show_images', body.blocked)}</button>
               <span className="rl-hint">{tr('ml_images_hint')}</span>
             </div>
           )}
           {body && body.html != null && (
             <iframe className={`ml-frame${dark ? ' dark' : ''}`} title={m.subject || tr('ml_no_subject')} srcDoc={dark ? body.html.replace('</head>', DARK_IMG) : body.html}
-              sandbox="allow-popups allow-popups-to-escape-sandbox" referrerPolicy="no-referrer" />
+              sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" referrerPolicy="no-referrer"
+              /* never allow-scripts: with same-origin it undoes the sandbox */
+              onLoad={(e) => { frameKeys(e.currentTarget); fitText(e.currentTarget) }} />
           )}
-          {body && body.html == null && <pre className="ml-text">{body.text}</pre>}
+          {body && body.html == null && (
+            <pre className="ml-text">{(body.parts || [[false, body.text]]).map(([q, t], i) => q
+              ? <details key={i} className="ml-q"><summary title={tr('ml_quote')}>⋯</summary>{t}</details>
+              : t)}</pre>
+          )}
           {body && body.files.length > 0 && (
             <div className="ml-files">
               <span className="rl-hint">{tr('ml_files')}</span>
@@ -128,7 +220,7 @@ function Tags({ msgs, colors, onPut }) {
     <div className="ml-tags">
       {have.map((g) => (
         <span key={g} className="ml-tag" style={tagStyle(colors, g)}>{g}
-          <button type="button" className="ml-tag-x" aria-label={tr('ml_tag_off', g)} title={tr('ml_tag_off', g)} onClick={() => put('unlabel', g)}>×</button></span>))}
+          <RackX aria-label={tr('ml_tag_off', g)} title={tr('ml_tag_off', g)} onClick={() => put('unlabel', g)} /></span>))}
       {all
         ? <>
           <input className="rl-in" style={{ width: '16ch' }} value={q} autoFocus placeholder={tr('ml_tag_name')} aria-label={tr('ml_tag_name')} spellCheck={false}
@@ -137,33 +229,66 @@ function Tags({ msgs, colors, onPut }) {
           {want && !(all.includes(want) || have.includes(want)) && <button type="button" className="rl-btn" onClick={() => put('label', want)}>{tr('ml_tag_new', want)}</button>}
           <button type="button" className="rl-btn" onClick={() => setAll(null)}>{tr('ml_close')}</button>
         </>
-        : <button type="button" className="rl-btn" onClick={() => getJson('labels').then((j) => setAll(j.labels), () => setAll([]))}>{tr('ml_tag_add')}</button>}
+        : <IconButton icon="tagFill" make title={tr('ml_tip_tag')} onClick={() => getJson('labels').then((j) => setAll(j.labels), () => setAll([]))} />}
       {said && <span className="rl-warn" role="status">{said}</span>}
     </div>
   )
 }
 
-function Thread({ at, box, colors, onWrite, onChanged, onClose }) {
+function Thread({ noLinks, at, box, colors, active, flip, draft, compose, onWrite, onChanged, onClose, onLeave, openRecord, openItem, solo }) {
   const [msgs, setMsgs] = useState(null)
-  const [open, setOpen] = useState({})
+  const [fly, setFly] = useState(null)       // the open trail: null shut, {} open over the mail, a fixed place when it opens away from it
+  const flyT = useRef(0)
+  const [sel, setSel] = useState(0)          // the mail shown; none chosen = the newest
   const [err, setErr] = useState('')
   const [sure, setSure] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [info, setInfo] = useState(() => !!localStorage.getItem('mail.info'))   // one choice for every mail, kept
   useEffect(() => {
     let live = true
     setMsgs(null); setErr('')
     getJson(`thread?${qs({ account: at.account, thread: at.thread, box })}`).then((d) => {
       if (!live) return
       setMsgs(d.messages)
-      const last = d.messages[d.messages.length - 1]
-      setOpen(last ? { [last.id]: true } : {})
+      setSel(draft ? 'draft' : 0)
       // opened here = read on the mail server too (quietly: a failure leaves it unread on both sides)
       const unread = d.messages.filter((m) => m.unread).map((m) => m.id)
       if (unread.length) send('mark', 'POST', { ids: unread, action: 'read' }).then(() => onChanged(), () => {})
     }, (e) => live && setErr(tr('ml_failed', e.message)))
     return () => { live = false }
   }, [at.account, at.thread, box])
+  // j or } / k or {: the next and the one before, as down and up a list (in the pane in use, and not while typing)
+  useEffect(() => {
+    const ids = [...(msgs || []).map((m) => m.id), ...(draft ? ['draft'] : [])]
+    if (!active || ids.length < 2) return undefined
+    const on = (e) => {
+      const el = document.activeElement
+      if (e.metaKey || e.ctrlKey || e.altKey || (el && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable))) return
+      const d = e.key === 'j' || e.key === '}' ? 1 : e.key === 'k' || e.key === '{' ? -1 : 0
+      if (!d) return
+      e.preventDefault()
+      setSel((v) => { const i = ids.indexOf(v); return ids[Math.max(0, Math.min(ids.length - 1, (i < 0 ? msgs.length - 1 : i) + d))] })
+    }
+    document.addEventListener('keydown', on)
+    return () => document.removeEventListener('keydown', on)
+  }, [active, msgs, draft])
+  // what a person linked to this conversation (racklist links.jsx): null until read, and the button greyed till then.
+  // Read again on coming back: the other end writes here too.
+  const rid = `${at.account}:${at.thread}`
+  const [linked, setLinked] = useState(null)
+  useEffect(() => {
+    let live = true
+    setLinked(null)
+    const read = () => getJson(`linked?${qs({ id: rid })}`).then((d) => live && setLinked(d.linked), () => {})
+    read()
+    window.addEventListener('focus', read)
+    const off = onShownAgain(read)
+    return () => { live = false; window.removeEventListener('focus', read); off() }
+  }, [rid])
+  const link = ({ linked: next }) => { setLinked(next); send('linked', 'PUT', { id: rid, linked: next }).catch((e) => setErr(tr('ml_failed', e.message))) }
   if (!msgs) return <p className={`rl-msg${err ? ' rl-bad' : ''}`}>{err || tr('ml_loading')}</p>
+  if (!msgs.length) return <p className="rl-msg">{tr('ml_none')}</p>     // a tab kept from before, its mail since gone
+  const cur = msgs.find((m) => m.id === sel) || msgs[msgs.length - 1]
   const inInbox = msgs.some((m) => (m.labels || []).includes('\\Inbox'))
   const act = async (action, leave) => {
     setBusy(true); setErr('')
@@ -184,23 +309,75 @@ function Thread({ at, box, colors, onWrite, onChanged, onClose }) {
       onChanged()
     } catch (e) { setMsgs(was); throw e }
   }
+  const writing = sel === 'draft' && !!draft
+  const answer = async (mode) => { await onWrite(cur.id, mode); setSel('draft') }
+  // the trail: one step a mail, oldest first, and last the answer being written; under the pointer it opens into names and days
+  const trail = (msgs.length > 1 || draft) && (
+          <nav className={`ml-trail${fly ? ' open' : ''}${fly?.position ? ' away' : ''}${fly && !!fly.position !== !!flip ? ' back' : ''}`} aria-label={tr('ml_trail')}
+            onMouseLeave={() => { clearTimeout(flyT.current); setFly(null) }}
+            onMouseEnter={e => {
+              // opens only for a pointer that stays (150 ms), not one on its way across. Away from the mail, over the list;
+              // fixed, so the pane's own clipping does not cut it. No room there: opens over the mail.
+              // A pane docked left of the list (`flip`) has the trail on its right, and all of this mirrored.
+              const r = e.currentTarget.getBoundingClientRect()
+              clearTimeout(flyT.current)
+              const room = flip ? window.innerWidth - r.left : r.right
+              const side = flip ? { left: r.left, right: 'auto' } : { left: 'auto', right: window.innerWidth - r.right }
+              flyT.current = setTimeout(() => setFly(room >= 280 ? { position: 'fixed', top: r.top, height: r.height, bottom: 'auto', ...side } : {}), 150)
+            }}><div style={fly || undefined}>
+            {msgs.map((m, i) => (
+              <button key={m.id} type="button" className={`ml-step${!writing && m.id === cur.id ? ' on' : ''}${m.unread ? ' unread' : ''}`} aria-current={!writing && m.id === cur.id}
+                onClick={() => setSel(m.id)}><b>{i + 1}</b><span><Person who={m.sender} plain /></span><i>{when(m.date)}</i></button>
+            ))}
+            {draft && (
+              <button type="button" className={`ml-step${writing ? ' on' : ''}`} aria-current={writing} title={tr('ml_draft_step')}
+                onClick={() => setSel('draft')}><b><KitIcon name="edit" size={IC_ROW} /></b><span>{tr('ml_draft_step')}</span><i /></button>
+            )}
+          </div></nav>
+  )
+  if (writing) return compose(trail, flip)       // the same title row and trail, the writing where the mail stood
   return (
-    <div className="ml-thread">
-      <h2 className="ml-subject">{at.subject || tr('ml_no_subject')}</h2>
-      {box !== 'trash' && box !== 'junk' && <Tags msgs={msgs} colors={colors} onPut={tag} />}
-      <div className="ml-acts ml-acts-top">
-        {box !== 'trash' && box !== 'junk' && inInbox && <button type="button" className="rl-btn" disabled={busy} onClick={() => act('archive', box === 'inbox')}>{tr('ml_archive')}</button>}
-        {!inInbox && <button type="button" className="rl-btn" disabled={busy} onClick={() => act('inbox', box === 'trash' || box === 'junk')}>{tr('ml_to_inbox')}</button>}
-        <button type="button" className="rl-btn" disabled={busy} onClick={() => act('unread', false)}>{tr('ml_unread')}</button>
-        {box !== 'trash' && (sure
-          ? <><button type="button" className="rl-btn rl-warn" disabled={busy} onClick={() => act('trash', true)}>{tr('ml_trash_yes')}</button>
-            <button type="button" className="rl-btn" onClick={() => setSure(false)}>{tr('ml_send_back2')}</button></>
-          : <button type="button" className="rl-btn" disabled={busy} onClick={() => setSure(true)}>{tr('ml_to_trash')}</button>)}
-        {err && <span className="rl-warn" role="status">{err}</span>}
+    <div className={`ml-thread${flip ? ' ml-flip' : ''}${info ? '' : ' ml-bare'}${msgs.length === 1 ? ' ml-one' : ''}`}>
+      {/* the info mark, standing where a note's ribbon does: filled, the details are shown */}
+      <div className="ml-top">
+        <button type="button" className={`ml-mark${info ? ' on' : ''}`} aria-pressed={info} aria-label={tr(info ? 'ml_info_on' : 'ml_info_off')}
+          title={tr(info ? 'ml_info_on' : 'ml_info_off')} onClick={() => { localStorage.setItem('mail.info', info ? '' : '1'); setInfo(!info) }}>
+          <KitIcon name="info" size={IC} weight={info ? 'fill' : 'regular'} />
+        </button>
+        <h2 className="ml-subject" title={at.subject || cur.subject || ''}>{at.subject || cur.subject || tr('ml_no_subject')}</h2>
+        {/* all at the row's end: answering (the mail shown), then putting the conversation away, × and the bin */}
+        <div className="ml-top-acts">
+          {/* while the bin asks, only its two answers stand */}
+          {!sure && <>
+            {!solo && ['reply', 'all', 'forward'].map((mode) => (
+              <IconButton icon={WRITE_ICON[mode]} title={tr(`ml_tip_${mode}`)} key={mode} className="ml-answer" onClick={() => answer(mode)} />
+            ))}
+            {box !== 'trash' && box !== 'junk' && inInbox && <IconButton icon="box-arrow-down" title={tr('ml_tip_archive')} disabled={busy} onClick={() => act('archive', box === 'inbox')} />}
+            {!inInbox && <IconButton icon="tray-arrow-down" title={tr('ml_tip_inbox')} disabled={busy} onClick={() => act('inbox', box === 'trash' || box === 'junk')} />}
+            {!noLinks && <RackLinks fields={[]} rec={{ id: rid, linked: linked || [] }} patch={link} ctx={{ openRecord, openItem, say: setErr }}
+              me={linked ? { id: rid, label: cur.subject || at.subject || tr('ml_no_subject') } : undefined} />}
+            <IconButton icon="envelope-simple" title={tr('ml_tip_unread')} disabled={busy} onClick={() => act('unread', false)} />
+            <IconButton icon="close" title={tr('ml_close')} onClick={onLeave} />
+          </>}
+          {box !== 'trash' && (sure
+            ? <><button type="button" className="rl-btn rl-danger" disabled={busy} onClick={() => act('trash', true)}>{tr('ml_trash_yes')}</button>
+              <button type="button" className="rl-btn" onClick={() => setSure(false)}>{tr('ml_send_back2')}</button></>
+            : <IconButton icon="trash" className="rl-danger" title={tr('ml_tip_trash')} disabled={busy} onClick={() => setSure(true)} />)}
+          {err && <span className="rl-warn" role="status">{err}</span>}
+        </div>
       </div>
-      {msgs.map((m) => (
-        <Message key={m.id} m={m} open={!!open[m.id]} onWrite={onWrite} onToggle={() => setOpen((o) => ({ ...o, [m.id]: !o[m.id] }))} />
-      ))}
+      <div className="ml-main">
+        {trail}
+        {/* beside the trail, so it starts right under the title row */}
+        <div className="ml-w-col">
+          {/* the subject in full: the title row cuts a long one short */}
+          <div className="ml-fold"><div><div className="rl-rec"><Label icon="note">{tr('ml_c_subject')}</Label><div className="rl-fv">{cur.subject || at.subject || tr('ml_no_subject')}</div></div></div></div>
+          {box !== 'trash' && box !== 'junk' && (
+            <div className="ml-fold"><div><div className="rl-rec"><Label icon="tagFill">{tr('ml_c_tags')}</Label><div className="rl-fv"><Tags msgs={msgs} colors={colors} onPut={tag} /></div></div></div></div>
+          )}
+          <Message key={cur.id} m={cur} n={msgs.indexOf(cur) + 1} of={msgs.length} one={msgs.length === 1 && !draft} />
+        </div>
+      </div>
     </div>
   )
 }
@@ -213,19 +390,119 @@ const b64 = (file) => new Promise((ok, no) => {
 })
 const people = (...lines) => lines.join(',').split(/[,;]/).filter((x) => x.includes('@')).length
 
+// 'A <a@x>, b@y' -> one piece an address; a comma inside "quotes" or <> parts nothing
+const pieces = (v) => (String(v || '').match(/(?:"[^"]*"|<[^<>]*>|[^,;])+/g) || []).map((x) => x.trim()).filter(Boolean)
+
+/* An address line: each address a chip once it is finished (Enter, comma, Tab, or a pick from what is offered);
+   what is still being typed stands in the box, and is part of the line already, so it is saved and sent. */
+function People({ value, onChange, label, disabled }) {
+  const [text, setText] = useState('')
+  const [offers, setOffers] = useState([])
+  const { doc, book } = usePeople()
+  const [reg, setReg] = useState('')
+  const all = pieces(value)
+  const chips = text.trim() && all.at(-1) === text.trim() ? all.slice(0, -1) : all
+  const put = (list) => onChange(list.join(', '))
+  const type = (v) => {
+    const got = pieces(v)
+    if (/[,;]\s*$/.test(v) || got.length > 1) { setText(''); put([...chips, ...got]); return }
+    setText(v); put(got.length ? [...chips, ...got] : chips)
+  }
+  useEffect(() => {
+    const q = text.trim()
+    if (!q) { setOffers([]); return undefined }
+    let live = true
+    const t = setTimeout(() => getJson(`addresses?${qs({ q })}`).then((r) => live && setOffers(r.addresses), () => {}), 150)
+    return () => { live = false; clearTimeout(t) }
+  }, [text])
+  const need = text.trim().toLowerCase()
+  const known = !need ? [] : [...book].filter(([k, p]) => `${k} ${p.name} ${p.label}`.toLowerCase().includes(need)).slice(0, 8)
+    .map(([k, p]) => ({ value: !p.name ? p.email : `${/[^\p{L}\p{N}_ -]/u.test(p.name) ? `"${p.name.replace(/["\\]/g, '')}"` : p.name} <${p.email}>`, hint: `${p.label} ${k}` }))
+  const options = [...known, ...offers.filter((o) => !known.some((x) => emailOf(x.value) === emailOf(o))).map((o) => ({ value: o, hint: personOf(o)?.label }))]
+    .filter((o) => !chips.some((c) => emailOf(c) === emailOf(o.value)))
+  return (
+    <div className="ml-people" onClick={(e) => { if (e.target === e.currentTarget) e.currentTarget.querySelector('input')?.focus() }}
+      onKeyDown={(e) => { if (e.key === 'Backspace' && !text && chips.length && !e.nativeEvent.isComposing) { e.preventDefault(); put(chips.slice(0, -1)) } }}>
+      {chips.map((c, i) => (
+        <span key={`${c}${i}`} className={(personOf(c) ? `rl-auth ml-auth${personOf(c).shared ? ' rl-shared' : ''}` : `ml-chip${c.includes('@') ? '' : ' bad'}`) + meClass([personOf(c) && { id: personOf(c).id }, emailOf(c)].filter(Boolean))} title={c}>{personOf(c) ? <button type="button" className="ml-name" onClick={() => openPerson(personOf(c))}>{nameOf(c)}<Nth p={personOf(c)} /></button> : nameOf(c)}
+          {!disabled && doc && !personOf(c) && emailOf(c) && <button type="button" className="ml-reg-on" title={tr('ml_reg')} aria-label={tr('ml_reg')} onClick={() => setReg(c)}><KitIcon name="plus" size={IC} /></button>}
+          {!disabled && <RackX aria-label={tr('ml_addr_off', c)} title={tr('ml_addr_off', c)} onClick={() => { setText(''); put(chips.filter((_, k) => k !== i)) }} />}</span>
+      ))}
+      <Combo className="ml-fill" aria-label={label} value={text} disabled={disabled} spellCheck={false}
+        options={options} onChange={type} onPick={(v) => { setText(''); put([...chips, v]) }}
+        onEnter={() => setText('')} onLeave={() => setText('')} />
+      {reg && <Register who={reg} onDone={() => setReg('')} />}
+    </div>
+  )
+}
+
+// the answers written inside a conversation are kept under `in|<its tab>|<n>`, a mail in a tab of its own under the tab's id
+const hostOf = (key) => (key.startsWith('in|') ? key.slice(3, key.lastIndexOf('|')) : key)
+const inlineOf = (drafts, host) => Object.keys(drafts).find((k) => k.startsWith('in|') && hostOf(k) === host)
+const without = (o, key) => Object.fromEntries(Object.entries(o).filter(([k]) => k !== key))
+
 /** One mail being written. Its state (`d`) is kept by the page, so changing tabs or moving the
  *  tab to the other side loses nothing. Sending is two presses (the second names who it goes
  *  to and from where), then a wait in which it can be called back.
  *  ponytail: a draft lives in this page only; reload and it is gone. Keep drafts on the server
  *  (Gmail's Drafts) with stage 4. */
-function Compose({ id, d, set, from, onClose, guard, onChanged }) {
+/* The body of a mail being written: the browser's own editing (bold, sizes, lists), no library.
+   Filled once from the draft, then left to the typing. Pasting brings words only. */
+const RICH = [['bold', null, 'B'], ['italic', null, 'I'], ['underline', null, 'U'], ['fontSize', '2', 'A−'], ['fontSize', '3', 'A'],
+  ['fontSize', '5', 'A+'], ['insertUnorderedList', null, '•'], ['insertOrderedList', null, '1.'], ['removeFormat', null, '✕']]
+const escapeText = (t) => String(t || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+// where the earlier mail starts (as compose() writes it): kept folded behind "…" until asked for
+const QUOTE = /\n\n(?:-{10} 전달된 메일 -{10}\n|[^\n]*:\n> )/
+function Rich({ html, text, onChange, auto, label }) {
+  const box = useRef(null)
+  const tail = useRef(null)
+  if (tail.current === null) {
+    const at = String(text || '').search(QUOTE)
+    const t = at < 0 ? '' : text.slice(at)
+    tail.current = !html || html.endsWith(escapeText(t)) ? t : ''
+  }
+  const [folded, setFolded] = useState(() => !!tail.current)
+  useEffect(() => {
+    const t = tail.current
+    box.current.innerHTML = html ? html.slice(0, html.length - escapeText(t).length) : escapeText(String(text || '').slice(0, String(text || '').length - t.length))
+    if (auto) box.current.focus()
+  }, [])   // eslint-disable-line react-hooks/exhaustive-deps
+  const took = () => {
+    const el = box.current
+    // plain unless something was made to look different: then both go
+    onChange({ text: el.innerText + tail.current, html: el.querySelector('b,strong,i,em,u,font,ul,ol') ? el.innerHTML + escapeText(tail.current) : '' })
+  }
+  const unfold = () => {
+    box.current.insertAdjacentHTML('beforeend', escapeText(tail.current))
+    tail.current = ''
+    setFolded(false)
+  }
+  return (<>
+    <div className="ml-rich-bar" role="toolbar">
+      {RICH.map(([cmd, arg, face]) => (
+        <button key={cmd + arg} type="button" className="rl-btn" title={tr(`ml_fmt_${cmd}${arg || ''}`)} aria-label={tr(`ml_fmt_${cmd}${arg || ''}`)}
+          onMouseDown={(e) => e.preventDefault()} onClick={() => { document.execCommand(cmd, false, arg); took() }}>{face}</button>
+      ))}
+    </div>
+    <div ref={box} className={`ml-w-text ml-rich${folded ? ' folded' : ''}`} contentEditable suppressContentEditableWarning role="textbox" aria-multiline="true" aria-label={label}
+      onInput={took} onPaste={(e) => { e.preventDefault(); document.execCommand('insertText', false, e.clipboardData.getData('text/plain')) }}
+      onDrop={(e) => e.preventDefault()} />
+    {folded && <button type="button" className="ml-quote" title={tr('ml_quote_show')} aria-label={tr('ml_quote_show')} onClick={unfold}>⋯</button>}
+  </>)
+}
+
+function Compose({ id, d, set, from, onClose, onLeave, guard, onChanged, inline, trail, flip }) {
   const pick = useRef(null)
+  const [info, setInfo] = useState(() => localStorage.getItem('mail.write.info') !== '0')   // the fields: shown unless shut
   // what the mail starts with: empty, or the answer to / the passing on of another
   useEffect(() => {
     if (d.loaded) return
     if (d.did) {                               // a draft saved earlier
       // reloaded while it was going out (oid): keep watching it
-      getJson(`drafts/${d.did}`).then((c) => set({ files: [], keep: [], own: [], ...c, loaded: true, phase: d.oid ? 'wait' : 'edit' }),
+      getJson(`drafts/${d.did}`).then((c) => {
+        set({ files: [], keep: [], own: [], ...c, loaded: true, phase: d.oid ? 'wait' : 'edit' })
+        api(`drafts/${d.did}/seen`, { method: 'POST' }).catch(() => {})      // opened by a person: an agent may send it
+      },
         (e) => set({ loaded: true, phase: 'gone', say: tr('ml_failed', e.message) }))
       return
     }
@@ -248,12 +525,36 @@ function Compose({ id, d, set, from, onClose, guard, onChanged }) {
     return () => clearInterval(t)
   }, [d.phase, d.oid])   // eslint-disable-line react-hooks/exhaustive-deps
   // what is written is saved as a draft a moment after the typing stops
-  const body = () => ({ from: d.from, to: d.to, cc: d.cc, bcc: d.bcc, subject: d.subject, text: d.text, reply_to: d.reply_to,
+  const body = () => ({ from: d.from, to: d.to, cc: d.cc, bcc: d.bcc, subject: d.subject, text: d.text, html: d.html, reply_to: d.reply_to,
     forward_of: d.forward_of, files: d.files, keep: d.keep, own: d.own, by: d.by })
   const unsaved = d.loaded && d.phase === 'edit' && (d.rev || 0) !== (d.savedRev || 0)
+  const saving = useRef(null)     // one save at a time: two first saves would leave two drafts
+  const gone = useRef(false)      // thrown away or closed: nothing more to keep
   const keepDraft = () => {
     const rev = d.rev || 0
-    return send(`drafts/${d.did || 0}`, 'PUT', body()).then((r) => { set({ did: r.id, savedRev: rev }); onChanged() }, () => set({ say: tr('ml_draft_failed') }))
+    saving.current ||= send(`drafts/${d.did || 0}`, 'PUT', body()).then((r) => { set({ did: r.id, savedRev: rev }); onChanged(); return true },
+      () => { set({ say: tr('ml_draft_failed') }); return false }).finally(() => { saving.current = null })
+    return saving.current
+  }
+  // put out of sight (another step of the conversation, another tab) before the typing stopped: kept now
+  const flush = useRef(null)
+  flush.current = unsaved ? keepDraft : null
+  // ...and one left while waiting to go is watched to its end, or its draft would stay after it was sent
+  const away = useRef(null)
+  away.current = d.phase === 'wait' ? () => {
+    const { oid, did } = d
+    const t = setInterval(() => getJson(`outbox/${oid}`).then((o) => {
+      if (o.state === 'queued' || o.state === 'sending') return
+      clearInterval(t)
+      if (o.state === 'sent' && did) api(`drafts/${did}`, { method: 'DELETE' }).then(onChanged, () => {})
+    }, () => clearInterval(t)), 2000)
+  } : null
+  useEffect(() => () => { if (!gone.current) flush.current?.(); away.current?.() }, [])
+  const shut = async () => {
+    if (d.phase === 'sent') { onClose(); return }
+    if (!inline) { onLeave(); return }
+    if (unsaved && !await keepDraft()) return
+    gone.current = true; onClose()
   }
   useEffect(() => {
     if (!unsaved) return undefined
@@ -265,11 +566,13 @@ function Compose({ id, d, set, from, onClose, guard, onChanged }) {
     guard(id, () => {
       if (d.phase === 'wait') return false
       if (unsaved) keepDraft()
+      gone.current = true
       return true
     })
     return () => guard(id, null)
   })
   const drop = async () => {
+    gone.current = true
     if (d.did) await api(`drafts/${d.did}`, { method: 'DELETE' }).catch(() => {})
     onChanged(); onClose()
   }
@@ -278,15 +581,29 @@ function Compose({ id, d, set, from, onClose, guard, onChanged }) {
   const edit = d.phase === 'edit'
   const chg = (patch) => set({ ...patch, rev: (d.rev || 0) + 1, sure: false, say: '' })
   const put = (k) => (e) => chg({ [k]: e.target.value })
+  // another sending address: its signature takes the old one's place (one edited by hand is left alone)
+  const fromChange = async (from) => {
+    const sigs = await getJson('signatures').catch(() => ({}))
+    const block = (a) => (sigs[a] ? `\n\n-- \n${sigs[a]}` : '')
+    const swap = (s, was, now) => {
+      if (was) return s.replace(was, () => now)
+      const at = s.search(QUOTE)
+      return at < 0 ? s + now : s.slice(0, at) + now + s.slice(at)
+    }
+    const was = block(d.from), now = block(from)
+    chg({ from, sigAt: (d.sigAt || 0) + 1, text: swap(d.text || '', was, now), html: d.html ? swap(d.html, escapeText(was), escapeText(now)) : '' })
+  }
   const addFiles = async (e) => {
     const got = await Promise.all([...e.target.files].map(async (f) => ({ name: f.name, type: f.type, size: f.size, data: await b64(f) })))
     e.target.value = ''
     chg({ own: [...d.own, ...got] })
   }
+  // one press sends: the draft is kept first (a reload while it waits finds it), then it waits and can be called back
   const go = async () => {
     set({ say: '', busy: true })
+    if (unsaved) await keepDraft()
     const r = await fetch(`${PORTAL_BASE}/api/send`, { method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ from: d.from, to: d.to, cc: d.cc, bcc: d.bcc, subject: d.subject, text: d.text, reply_to: d.reply_to,
+      body: JSON.stringify({ from: d.from, to: d.to, cc: d.cc, bcc: d.bcc, subject: d.subject, text: d.text, html: d.html, reply_to: d.reply_to,
         forward_of: d.forward_of, forward_files: d.keep, files: d.own.map(({ name, type, data }) => ({ name, type, data })) }) }).catch(() => null)
     const j = r ? await r.json().catch(() => ({})) : {}
     if (r && r.status === 202) set({ phase: 'wait', oid: j.id, left: j.wait, busy: false })
@@ -296,83 +613,163 @@ function Compose({ id, d, set, from, onClose, guard, onChanged }) {
     const r = await api(`outbox/${d.oid}`, { method: 'DELETE' }).then((x) => x.json(), () => ({}))
     if (r.cancelled) set({ phase: 'edit', say: tr('ml_send_cancelled') })
   }
-  const field = (k, label) => (
-    <label className="ml-w-row"><span>{label}</span>
-      <input className="rl-in" value={d[k] || ''} disabled={!edit} onChange={put(k)} spellCheck={false} autoComplete="off" /></label>
-  )
+  const people_ = (k, label, icon) => (<>
+    <Label icon={icon}>{label}</Label>
+    <div className="rl-fv ml-full"><People label={label} value={d[k]} disabled={!edit} onChange={(v) => chg({ [k]: v })} /></div>
+  </>)
   return (
-    <div className="ml-write">
-      <div className="ml-w-row"><span>{tr('ml_from')}</span>
-        <span className="rl-seg">{from.map((a) => (
-          <button key={a} type="button" className={`rl-btn${d.from === a ? ' on' : ''}`} aria-pressed={d.from === a} disabled={!edit}
-            onClick={() => chg({ from: a })}>{a}</button>
-        ))}</span>
+    <div className={`ml-write${info ? '' : ' ml-bare'}${flip ? ' ml-flip' : ''}`}>
+      {/* the same title row as an open mail's: the info mark shows the fields, the buttons stand at its end */}
+      <div className="ml-top">
+        <button type="button" className={`ml-mark${info ? ' on' : ''}`} aria-pressed={info} aria-label={tr(info ? 'ml_info_on' : 'ml_info_off')}
+          title={tr(info ? 'ml_info_on' : 'ml_info_off')} onClick={() => { localStorage.setItem('mail.write.info', info ? '0' : ''); setInfo(!info) }}>
+          <KitIcon name="info" size={IC} weight={info ? 'fill' : 'regular'} />
+        </button>
+        <h2 className="ml-subject" title={d.subject || ''}>{d.subject || tr('ml_new')}</h2>
+        <span className={`ml-w-say${d.say && d.phase !== 'sent' ? ' bad' : ''}`} role="status" title={d.say || ''}>
+          {d.phase === 'wait' ? (d.going ? tr('ml_send_going') : tr('ml_send_wait', d.left ?? '')) : d.say || (edit && d.did && !unsaved ? tr('ml_draft_saved') : '')}
+        </span>
+        <div className="ml-top-acts">
+          {d.phase === 'wait' && !d.going && <button type="button" className="rl-btn rl-danger" onClick={callBack}>{tr('ml_send_stop')}</button>}
+          {edit && !d.sure && <IconButton icon="send" className="ml-send" title={tr('ml_tip_send')} disabled={d.busy || !people(d.to, d.cc, d.bcc)} onClick={go}>{tr('ml_send')}</IconButton>}
+          {edit && !d.sure && <IconButton icon="attach" title={tr('ml_tip_file')} onClick={() => pick.current?.click()} />}
+          {!d.sure && <RackLinks fields={[]} rec={{ id }} ctx={{}} />}
+          {!d.sure && !(inline && d.phase === 'wait') && <IconButton icon="close" title={tr('ml_close')} onClick={shut} />}
+          {edit && (d.sure
+            ? <><button type="button" className="rl-btn rl-danger" onClick={drop}>{tr('ml_drop_yes')}</button>
+              <button type="button" className="rl-btn" onClick={() => set({ sure: false })}>{tr('ml_send_back2')}</button></>
+            : <IconButton icon="trash" className="rl-danger" title={tr('ml_tip_drop')} onClick={() => set({ sure: true })} />)}
+        </div>
+        <input ref={pick} type="file" multiple hidden onChange={addFiles} />
       </div>
-      {field('to', tr('ml_to'))}
-      {field('cc', tr('ml_cc'))}
-      {field('bcc', tr('ml_bcc'))}
-      {field('subject', tr('ml_c_subject'))}
-      <textarea className="rl-in ml-w-text" value={d.text || ''} disabled={!edit} onChange={put('text')} aria-label={tr('ml_body')} />
-      <div className="ml-files">
-        <span className="rl-hint">{tr('ml_files')}</span>
+      <div className="ml-main">
+        {trail}
+        <div className="ml-w-col">
+      {!edit ? <>
+        <div className="ml-fold"><div><div className="rl-rec">
+          {[['send', 'ml_c_who', d.from], ['envelope-simple', 'ml_to', d.to], ['users', 'ml_cc', d.cc], ['eye', 'ml_bcc', d.bcc], ['note', 'ml_c_subject', d.subject]]
+            .filter(([, k, v]) => v || k === 'ml_c_subject').map(([icon, k, v]) => (
+              <Fragment key={k}><Label icon={icon} n={k === 'ml_c_subject' ? 0 : pieces(v).length}>{tr(k)}</Label><div className="rl-fv">{k === 'ml_c_subject' ? v || tr('ml_no_subject') : <People_ line={v} />}</div></Fragment>
+            ))}
+        </div></div></div>
+        <div className="ml-w-text ml-w-sent">{d.text}</div>
+      </> : <>
+      <div className="ml-fold"><div><div className="rl-rec">
+        <Label icon="send">{tr('ml_c_who')}</Label>
+        <div className="rl-fv">
+          <Select className="rl-in ml-from" aria-label={tr('ml_from')} value={d.from || ''} disabled={!edit} onChange={(e) => fromChange(e.target.value)}>
+            {from.map((a) => <option key={a} value={a}>{a}</option>)}
+          </Select>
+        </div>
+        {people_('to', tr('ml_to'), 'envelope-simple')}
+        {people_('cc', tr('ml_cc'), 'users')}
+        {people_('bcc', tr('ml_bcc'), 'eye')}
+        <Label icon="note">{tr('ml_c_subject')}</Label>
+        <div className="rl-fv ml-full"><input className="ml-fill" aria-label={tr('ml_c_subject')} value={d.subject || ''} disabled={!edit} onChange={put('subject')} spellCheck={false} autoComplete="off" /></div>
+      </div></div></div>
+      <Rich key={d.sigAt || 0} html={d.html} text={d.text} auto={inline} label={tr('ml_body')} onChange={chg} />
+      </>}
+      {((d.files || []).length > 0 || d.own.length > 0) && <div className="rl-rec ml-w-files"><Label icon="attach">{tr('ml_files')}</Label><div className="rl-fv ml-files">
         {(d.files || []).map((f) => (
           <label key={`o${f.n}`} className="ml-w-file"><input type="checkbox" disabled={!edit} checked={d.keep.includes(f.n)}
             onChange={(e) => chg({ keep: e.target.checked ? [...d.keep, f.n] : d.keep.filter((n) => n !== f.n) })} /> {f.name} <i className="rl-hint">{size(f.size)}</i></label>
         ))}
         {d.own.map((f, i) => (
           <span key={`n${i}`} className="ml-w-file">{f.name} <i className="rl-hint">{size(f.size)}</i>
-            {edit && <button type="button" className="rl-x" aria-label={tr('ml_file_drop', f.name)} onClick={() => chg({ own: d.own.filter((_, k) => k !== i) })}>×</button>}</span>
+            {edit && <RackX aria-label={tr('ml_file_drop', f.name)} onClick={() => chg({ own: d.own.filter((_, k) => k !== i) })} />}</span>
         ))}
-        {edit && <button type="button" className="rl-btn" onClick={() => pick.current?.click()}>{tr('ml_file_add')}</button>}
-        <input ref={pick} type="file" multiple hidden onChange={addFiles} />
-      </div>
-      <div className="ml-w-foot" role="status">
-        {edit && <button type="button" className="rl-btn rl-go" disabled={d.busy || !people(d.to, d.cc, d.bcc)} onClick={() => set({ phase: 'sure', say: '' })}>{tr('ml_send')}</button>}
-        {d.phase === 'sure' && <>
-          <span className="ml-w-sure">{tr('ml_send_sure', d.from, people(d.to, d.cc, d.bcc))}</span>
-          <button type="button" className="rl-btn rl-go" disabled={d.busy} onClick={go}>{tr('ml_send_yes')}</button>
-          <button type="button" className="rl-btn" onClick={() => set({ phase: 'edit' })}>{tr('ml_send_back')}</button>
-        </>}
-        {d.phase === 'wait' && <>
-          <span className="ml-w-sure">{d.going ? tr('ml_send_going') : tr('ml_send_wait', d.left ?? '')}</span>
-          {!d.going && <button type="button" className="rl-btn" onClick={callBack}>{tr('ml_send_stop')}</button>}
-        </>}
-        {d.phase === 'sent' && <button type="button" className="rl-btn" onClick={onClose}>{tr('ml_close')}</button>}
-        {edit && (d.sure
-          ? <><button type="button" className="rl-btn rl-warn" onClick={drop}>{tr('ml_drop_yes')}</button>
-            <button type="button" className="rl-btn" onClick={() => set({ sure: false })}>{tr('ml_send_back2')}</button></>
-          : <button type="button" className="rl-btn" onClick={() => set({ sure: true })}>{tr('ml_drop')}</button>)}
-        {edit && !d.say && d.did > 0 && !unsaved && <span className="rl-hint">{tr('ml_draft_saved')}</span>}
-        {d.say && <span className={d.phase === 'sent' ? 'rl-hint' : 'rl-warn'}>{d.say}</span>}
+      </div></div>}
+        </div>
       </div>
     </div>
   )
 }
 
-function Settings({ me, onClose, onSaved }) {
+// remote pictures are held back unless this is on; it is this browser's choice, and takes effect on the next mail opened
+function ShowImages() {
+  const [on, setOn] = useState(() => !!localStorage.getItem('mail.images'))
+  const set = (v) => { setOn(v); if (v) localStorage.setItem('mail.images', '1'); else localStorage.removeItem('mail.images') }
+  return (
+    <RackField label={tr('ml_set_images')}>
+      <RackSwitch value={on} onChange={set} label={tr('ml_set_images')} />
+      <span className="rl-hint">{tr('ml_images_hint')}</span>
+    </RackField>
+  )
+}
+
+// whether an agent may send (mcp mail_send); the server holds the other limits
+function McpSend() {
+  const [is, setIs] = useState({})
+  useEffect(() => { getJson('mcp-send').then(setIs, () => {}) }, [])
+  const set = (patch) => send('mcp-send', 'PUT', patch).then(setIs, () => {})
+  return (
+    <>
+      <RackField label={tr('ml_set_mcp_send')}>
+        <RackSwitch value={!!is.on} onChange={(v) => set({ on: v })} label={tr('ml_set_mcp_send')} />
+        <span className="rl-hint">{tr('ml_mcp_send_hint')}</span>
+      </RackField>
+      {is.on && (
+        <RackField label={tr('ml_set_mcp_unattended')}>
+          <RackSwitch value={!!is.unattended} onChange={(v) => set({ unattended: v })} label={tr('ml_set_mcp_unattended')} />
+          <span className="rl-hint">{tr('ml_mcp_unattended_hint')}</span>
+        </RackField>
+      )}
+    </>
+  )
+}
+
+// a signature for each sending address, put under what is written (compose)
+function Signatures({ addresses }) {
+  const [was, setWas] = useState(null)
+  const [got, setGot] = useState({})
+  const [said, setSaid] = useState('')
+  useEffect(() => { getJson('signatures').then((r) => { setWas(r); setGot(r) }, () => setSaid(tr('ml_loading'))) }, [])
+  const dirty = !!was && addresses.some((a) => (got[a] || '') !== (was[a] || ''))
+  const save = () => send('signatures', 'PUT', Object.fromEntries(addresses.map((a) => [a, got[a] || '']))).then(
+    (r) => { setWas(r); setGot(r); setSaid('') }, (e) => setSaid(tr('ml_failed', e.message)))
+  return (
+    <SettingCard icon="note" title={tr('ml_sig_title')} dirty={dirty} onSave={save} said={said}>
+      {addresses.map((a) => (
+        <RackField key={a} label={a}>
+          <textarea className="rl-in ml-sig" rows={4} disabled={!was} value={got[a] || ''} aria-label={`${tr('ml_sig_title')} ${a}`}
+            onChange={(e) => setGot({ ...got, [a]: e.target.value })} />
+        </RackField>
+      ))}
+    </SettingCard>
+  )
+}
+
+// Settings, one card a subject (racklist settings.jsx): a switch is saved as pressed, what is typed by the floppy on the band.
+function Settings({ me, onSaved }) {
   const [name, setName] = useState(me.manager || '')
   const [said, setSaid] = useState('')
   const save = async () => {
     try {
-      await api('manager', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ manager: name.trim() }) })
+      await send('manager', 'PUT', { manager: name.trim() })
       setSaid(tr('ml_saved')); onSaved()
     } catch (e) { setSaid(tr('ml_failed', e.message)) }
   }
+  const mails = Object.values(me.counts || {}).reduce((a, b) => a + b, 0)
   return (
-    <div className="ml-settings">
-      <label className="ml-set-row">
-        <span>{tr('ml_manager')}</span>
-        <input className="rl-in" value={name} onChange={(e) => { setName(e.target.value); setSaid('') }} />
-      </label>
-      <span className="rl-hint">{tr('ml_manager_hint')}</span>
-      <div className="ml-set-row">
-        <button type="button" className="rl-btn rl-go" onClick={save}>{tr('ml_save')}</button>
-        <button type="button" className="rl-btn" onClick={onClose}>{tr('ml_close')}</button>
-        <span className="rl-hint" role="status">{said}</span>
-      </div>
+    <div className="rl-settings">
+      <SettingCard icon="gear-six" title={tr('ml_set_general')} dirty={name.trim() !== (me.manager || '')} onSave={save}
+        onRevert={() => setName(me.manager || '')} said={said}>
+        <RackField label={tr('ml_manager')}>
+          <input className="rl-in" value={name} aria-label={tr('ml_manager')} spellCheck={false}
+            onChange={(e) => { setName(e.target.value); setSaid('') }} onKeyDown={(e) => { if (e.key === 'Enter') save() }} />
+          <span className="rl-hint">{tr('ml_manager_hint')}</span>
+        </RackField>
+        <ShowImages />
+        <McpSend />
+      </SettingCard>
+      <Signatures addresses={me.addresses || []} />
       <TagColors colors={me.tagColors || {}} onSaved={onSaved} />
       <Accounts onSaved={onSaved} />
-      {me.admin && <Inbound on={me.inbound} onSaved={onSaved} />}
+      <Inbound on={me.inbound} onSaved={onSaved} />
+      <SettingCard icon="info" title={tr('rk_set_info')}>
+        <McpRoute />
+        <RackField label={tr('ml_set_mails')}><span className="rl-mono">{tr('ml_n', mails)}</span></RackField>
+      </SettingCard>
     </div>
   )
 }
@@ -387,19 +784,17 @@ function Inbound({ on, onSaved }) {
     .then((j) => { setKey(j.key || ''); setSure(''); setSaid(''); onSaved() }, (e) => { setSure(''); setSaid(tr('ml_failed', e.message)) })
   const ask = (method) => (on && sure !== method ? setSure(method) : run(method))
   return (
-    <div className="ml-accts">
-      <b>{tr('ml_in_title')}</b>
-      <span className="rl-hint">{tr(on ? 'ml_in_on' : 'ml_in_off')}</span>
-      <label className="ml-set-row"><span>INBOUND_URL</span><input className="rl-in ml-wide" readOnly value={new URL(`${PORTAL_BASE}/api/inbound`, window.location.href).href} onFocus={(e) => e.target.select()} /></label>
-      {key && <label className="ml-set-row"><span>INBOUND_KEY</span><input className="rl-in ml-wide" readOnly value={key} onFocus={(e) => e.target.select()} /></label>}
-      {key && <span className="rl-hint">{tr('ml_in_once')}</span>}
-      <div className="ml-set-row">
+    <SettingCard icon="download-simple" title={tr('ml_in_title')} said={sure ? tr('ml_in_sure') : said}>
+      <RackField label={tr('ml_set_state')}><span className="rl-hint">{tr(on ? 'ml_in_on' : 'ml_in_off')}</span></RackField>
+      <RackField label="INBOUND_URL"><input className="rl-in rl-wide" readOnly aria-label="INBOUND_URL" value={new URL(`${PORTAL_BASE}/api/inbound`, window.location.href).href} onFocus={(e) => e.target.select()} /></RackField>
+      {key && <RackField label="INBOUND_KEY"><input className="rl-in rl-wide" readOnly aria-label="INBOUND_KEY" value={key} onFocus={(e) => e.target.select()} />
+        <span className="rl-hint">{tr('ml_in_once')}</span></RackField>}
+      <RackField label={tr('ml_set_key')}>
         <button type="button" className={`rl-btn${sure === 'POST' ? ' rl-warn' : ''}`} onClick={() => ask('POST')}>{tr(sure === 'POST' ? 'ml_in_new_yes' : on ? 'ml_in_new' : 'ml_in_make')}</button>
         {on && <button type="button" className={`rl-btn${sure === 'DELETE' ? ' rl-warn' : ''}`} onClick={() => ask('DELETE')}>{tr(sure === 'DELETE' ? 'ml_in_shut_yes' : 'ml_in_shut')}</button>}
         {sure && <button type="button" className="rl-btn" onClick={() => setSure('')}>{tr('ml_send_back2')}</button>}
-        <span className="rl-hint" role="status">{sure ? tr('ml_in_sure') : said}</span>
-      </div>
-    </div>
+      </RackField>
+    </SettingCard>
   )
 }
 
@@ -417,8 +812,7 @@ function TagColors({ colors, onSaved }) {
   const paint = (color) => send('tag-colors', 'PUT', { label: at, color }).then(() => { setSaid(''); onSaved() }, (e) => setSaid(tr('ml_failed', e.message)))
   if (!names.length) return null
   return (
-    <div className="ml-accts">
-      <b>{tr('ml_tc_title')}</b>
+    <SettingCard icon="tagFill" title={tr('ml_tc_title')} said={said} free={<>
       <div className="ml-set-row">
         {names.map((g) => <button key={g} type="button" className={`ml-tag ml-tag-pick${at === g ? ' on' : ''}`} aria-pressed={at === g} style={tagStyle(colors, g)} onClick={() => setAt(at === g ? '' : g)}>{g}</button>)}
       </div>
@@ -426,9 +820,8 @@ function TagColors({ colors, onSaved }) {
         <span className="rl-hint">{tr('ml_tc_for', at)}</span>
         {PALETTE.map((c) => <button key={c.join()} type="button" className="ml-tag ml-tag-pick" style={{ background: c[0], color: c[1], borderColor: c[0] }} aria-label={c.join(' ')} onClick={() => paint(c)}>Aa</button>)}
         <button type="button" className="rl-btn" onClick={() => paint(null)}>{tr('ml_tc_none')}</button>
-        {said && <span className="rl-warn" role="status">{said}</span>}
       </div>}
-    </div>
+    </>} />
   )
 }
 
@@ -462,8 +855,7 @@ function Accounts({ onSaved }) {
     } catch (e) { put(i, { sure: false }); setSaid((x) => ({ ...x, [i]: tr('ml_failed', e.message) })) }
   }
   return (
-    <div className="ml-accts">
-      <b>{tr('ml_ac_title')}</b>
+    <SettingCard icon="users" title={tr('ml_ac_title')} free={<div className="ml-accts">
       {rows.map((r, i) => (
         <div key={i} className="ml-set-row">
           <input className="rl-in" style={{ width: '8ch' }} value={r.name} disabled={!r.fresh} placeholder={tr('ml_ac_name')} aria-label={tr('ml_ac_name')}
@@ -490,7 +882,7 @@ function Accounts({ onSaved }) {
         <button type="button" className="rl-btn" onClick={() => add(OWN)}>{tr('ml_ac_add_own')}</button>
         <span className="rl-hint">{tr('ml_ac_hint')}</span>
       </div>
-    </div>
+    </div>} />
   )
 }
 
@@ -503,25 +895,99 @@ function tagStyle(colors, g) {
   return undefined
 }
 
+// a number on an icon: two digits fit; past 99 only how many digits (E2 = hundreds). The exact one is in the tooltip.
+const short = (n) => (n > 99 ? `E${String(n).length - 1}` : n)
+
+// what each column is sorted and filtered by. `many`: the values a filter offers, when a cell holds several.
+const nameList = (t) => String(t.recipients || '').split(',').map(nameOf).filter(Boolean)
+const day = (t) => (t.date ? new Date(t.date).toLocaleDateString('sv-SE') : '')
+const SORTERS = {
+  date: Object.assign((t) => t.date || '', { shown: day }),
+  who: (t) => (t.draft ? '' : nameOf(t.sender)),
+  to: Object.assign((t) => nameList(t).join(', '), { many: nameList }),
+  tags: Object.assign((t) => (t.tags || []).join(', '), { many: (t) => t.tags || [] }),
+  subject: (t) => t.subject || '',
+  info: Object.assign(() => '', { many: (t) => [t.fav && tr('ml_f_fav'), tr(t.unread ? 'ml_i_unread' : 'ml_i_read'), tr(t.solo ? 'ml_i_solo' : 'ml_i_group'),
+    t.count > 1 && tr('ml_f_talk'), t.files > 0 && tr('ml_f_files')].filter(Boolean) }),
+}
+// the first column has no one value: its arrow up puts starred first, down unread first
+const sortRows = (rows, sort) => (asSorts(sort).length ? [...rows].sort((a, b) => {
+  for (const s of asSorts(sort)) {
+    const key = s.dir > 0 ? 'fav' : 'unread'
+    const r = s.k === 'info' ? !!b[key] - !!a[key] : bySome(SORTERS[s.k], s.dir)(a, b)
+    if (r) return r
+  }
+  return 0
+}) : rows)
+const NOROWS = []
+
 const COLS = [
-  { k: 'fav', w: 26, min: 26, fix: true },
-  { k: 'num', w: 40, min: 30, fix: true, label: '#' },
+  { k: 'info', w: 118, min: 118 },
   { k: 'date', w: 104, min: 70 },
   { k: 'who', w: 130, min: 70 },
   { k: 'to', w: 130, min: 70 },
-  { k: 'kind', w: 52, min: 40 },
   { k: 'tags', w: 120, min: 50 },
   { k: 'subject', w: 520, min: 140 },
 ]
 
+// 'account:thread', the id a conversation goes by outside this page
+const split_ = (rid) => { const i = String(rid).indexOf(':'); return [String(rid).slice(0, i), String(rid).slice(i + 1)] }
+
+/** ?solo=<id>: one conversation and nothing else, for another service to show in a tab. Answering is done in mail itself. */
+export function Solo({ id }) {
+  useMe()
+  usePeople()
+  const [me, setMe] = useState(null)
+  const [bad, setBad] = useState('')
+  useEffect(() => { getJson('me').then(setMe, (e) => setBad(tr('ml_failed', e.message))) }, [])
+  const [account, thread] = split_(id)
+  const at = useMemo(() => ({ account, thread }), [account, thread])
+  const close = () => { if (window.parent !== window) window.parent.postMessage({ rackClose: { was: id } }, window.location.origin) }
+  return (
+    <div className="rl ml-solo" style={brandStyle()}>
+      {bad ? <p className="rl-msg rl-bad">{bad}</p> : me && <Thread noLinks={me.further} at={at} box="all" solo colors={me.tagColors} onChanged={() => {}} onClose={close} onLeave={close} />}
+    </div>
+  )
+}
+
+/** A further mailbox, seen by the account that may name its owner (and nothing else of it). */
+function Owner({ got }) {
+  const [name, setName] = useState(got.owner)
+  const [was, setWas] = useState(got.owner)
+  const [said, setSaid] = useState('')
+  const save = () => send('owner', 'PUT', { owner: name.trim() })
+    .then((r) => { setWas(r.owner); setName(r.owner); setSaid(tr('ml_saved')) }, (e) => setSaid(tr('ml_failed', e.message)))
+  return (
+    <div className="rl" style={brandStyle()}>
+      <div className="rl-settings">
+        <SettingCard icon="user" title={`${tr('ml_owner')} · ${got.project}`} dirty={got.free && name.trim() !== was} onSave={save}
+          onRevert={() => setName(was)} said={said}>
+          <RackField label={tr('ml_owner')}>
+            <input className="rl-in" value={name} disabled={!got.free} aria-label={tr('ml_owner')} spellCheck={false}
+              onChange={(e) => { setName(e.target.value); setSaid('') }} onKeyDown={(e) => { if (e.key === 'Enter') save() }} />
+            <span className="rl-hint">{tr(got.free ? 'ml_owner_hint' : 'ml_owner_fixed')}</span>
+          </RackField>
+        </SettingCard>
+      </div>
+    </div>
+  )
+}
+
 export default function App() {
+  useMe()
+  usePeople()      // names in the list follow the authors list
   const [me, setMe] = useState(null)
   const [denied, setDenied] = useState('')
+  const [naming, setNaming] = useState(null)      // {project, owner, free}: not ours to read, ours to hand out
   const [box, setBox] = useState('inbox')
   const [addr, setAddr] = useState('')
   const [typed, setTyped] = useState('')
   const [q, setQ] = useState('')
   const [list, setList] = useState(null)
+  const [sort, setSort] = useState(() => { try { return asSorts(JSON.parse(localStorage.getItem('mail.sort'))).filter(Boolean) } catch { return [] } })
+  const filter = useFacetFilter(list || NOROWS, SORTERS)
+  useEffect(() => { try { localStorage.setItem('mail.sort', JSON.stringify(sort)) } catch { /* private mode */ } }, [sort])
+  useEffect(() => { filter.clear() }, [box])   // eslint-disable-line react-hooks/exhaustive-deps
   const [more, setMore] = useState('')
   // Opened conversations are the rack's editor tabs. No storage key: a tab's name is a mail's
   // subject, and the browser's storage is shared by every service on this origin.
@@ -530,15 +996,31 @@ export default function App() {
   const panes = useEditorPanes('mail.panes')
   const split = usePaneSplit('mail.split')
   const [drafts, setDrafts] = useState(() => stored('mail.writes', {}))     // { tab id: the mail being written }
-  const nth = useRef(Math.max(0, ...Object.keys(drafts).map((k) => +k.split(':')[1] || 0)))
+  const nth = useRef(Math.max(0, ...Object.keys(drafts).map((k) => +(k.match(/\d+$/)?.[0] || 0))))
   useEffect(() => {
-    store('mail.writes', Object.fromEntries(Object.entries(drafts).filter(([k, d]) => d.phase !== 'sent' && panes.tabs.some((t) => t.id === k))
+    store('mail.writes', Object.fromEntries(Object.entries(drafts).filter(([k, d]) => d.phase !== 'sent' && panes.tabs.some((t) => t.id === hostOf(k)))
       .map(([k, d]) => [k, d.did ? { did: d.did, ...(d.phase === 'wait' && { oid: d.oid }) } : { mid: d.mid, mode: d.mode }])))
   }, [drafts, panes.tabs])
   useEffect(() => {          // a written tab with nothing behind it (sent before the reload) is closed
     panes.tabs.filter((t) => t.kind === 'write' && !drafts[t.id]).forEach((t) => panes.close(t.id))
   }, [])   // eslint-disable-line react-hooks/exhaustive-deps
-  const write = (mid = 0, mode = 'new') => {
+  // answering (or passing on) a mail that already has an unsent draft opens that draft, as Gmail does
+  // `host`: the conversation's tab the answer is written in, under its mails; without it, a tab of its own
+  const write = async (mid = 0, mode = 'new', host = '') => {
+    if (mid) {
+      const of = mode === 'forward' ? 'forward_of' : 'reply_to'
+      const same = (d) => d && d.phase !== 'sent' && d.phase !== 'gone' && (d.loaded ? d[of] === mid : d.mid === mid && (d.mode === 'forward') === (mode === 'forward'))
+      if (host && same(drafts[inlineOf(drafts, host)])) return
+      const tab = panes.tabs.find((t) => same(drafts[t.id]))
+      if (tab) { panes.open(tab); return }
+      const kept = await getJson('drafts').then((r) => r.drafts.find((x) => x[of] === mid), () => null)
+      if (host) {
+        const key = `in|${host}|${nth.current += 1}`
+        setDrafts((ds) => ({ ...without(ds, inlineOf(ds, host)), [key]: { mid, mode, ...(kept && { did: kept.id }) } }))
+        return
+      }
+      if (kept) { openDraft({ draft: kept.id, subject: kept.subject }); return }
+    }
     const id = `write:${nth.current += 1}`
     setDrafts((ds) => ({ ...ds, [id]: { mid, mode } }))
     panes.open({ id, kind: 'write', label: tr(mode === 'new' ? 'ml_new' : `ml_w_${mode}`) })
@@ -551,23 +1033,70 @@ export default function App() {
   }
   const openDraft = (t) => {
     // a draft that is already being written in a tab is shown there, not opened twice
-    const id = Object.keys(drafts).find((k) => drafts[k].did === t.draft) || `draft:${t.draft}`
+    const held = Object.keys(drafts).find((k) => drafts[k].did === t.draft && panes.tabs.some((x) => x.id === hostOf(k)))
+    if (held?.startsWith('in|')) { panes.open(panes.tabs.find((x) => x.id === hostOf(held))); return }
+    const id = held || `draft:${t.draft}`
     setDrafts((ds) => (ds[id] ? ds : { ...ds, [id]: { did: t.draft } }))
     panes.open({ id, kind: 'write', label: t.subject || tr('ml_new') })
   }
+  // a record of another service, in a tab beside (its own page for it alone); closing it goes back to `from`
+  const openRecord = ({ svc, proj, id, label }, from) => serviceColor(svc).then((color) =>
+    panes.open({ id: `rec:${svc}:${id}`, kind: 'frame', label, color, src: `/pp/${svc}/${proj}/?solo=${encodeURIComponent(id)}`, ...(from && { from }) }))
+  opener.open = (link) => openRecord(link)
+  // an authors editor closed: what it changed shows in the chips
+  const editing = panes.tabs.filter((x) => String(x.id).startsWith('rec:authors:')).length
+  useEffect(() => { loadPeople() }, [editing])
+  const openMail = async (rid, from) => {
+    const [account, thread] = split_(rid)
+    const subject = await getJson(`thread?${qs({ account, thread, box: 'all' })}`).then((d) => d.messages.at(-1)?.subject, () => '')
+    panes.open({ id: rid, label: subject || tr('ml_no_subject'), subject, account, thread, box: 'all', ...(from && { from }) })
+  }
+  useEffect(() => {          // #open=<id>: another service sends the person here
+    const rid = takeOpenRequest()
+    if (rid && !rid.startsWith('rec:')) openMail(rid)
+  }, [])   // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {          // what a solo page framed here asks for
+    const take = (e) => {
+      if (e.origin !== window.location.origin) return
+      if (e.data?.rackOpen) openRecord(e.data.rackOpen)
+      const was = e.data?.rackClose?.was
+      const t = was && panes.tabs.find((x) => x.kind === 'frame' && new URLSearchParams(x.src.split('?')[1]).get('solo') === String(was))
+      if (t) panes.close(t.id)
+    }
+    window.addEventListener('message', take)
+    return () => window.removeEventListener('message', take)
+  }, [panes])   // eslint-disable-line react-hooks/exhaustive-deps
   const again = useRef(null)
   const findRef = useRef(null)
   useFindKey(findRef)
   const [busy, setBusy] = useState(false)
   const [settings, setSettings] = useState(false)
+  const stood = useRef(false)      // editors were showing when settings opened: back when it closes
   const widths = useColumnWidths('mail.cols3', COLS)
   const seq = useRef(0)
   const menu = useRackMenu()
   const groups = useMenuGroups()
   const barBox = useRef(null)
-  const spread = useTabSpread(barBox, BOXES.length, box, true)
+  const spread = useTabSpread(barBox, BOXES.length + (settings ? 1 : 0), settings ? 'settings' : box, true)
+  // as the rack frame (racklist/list.js): editors on both sides share the room, the list steps out
+  const showEdit = panes.showing
+  const showList = !showEdit || (panes.cols.length < 2 && !panes.full)
+  // as racklist service.jsx: the editors step aside; one asked for meanwhile (⌥3, a new mail) closes the settings
+  const leaveSettings = () => { setSettings(false); if (stood.current) { stood.current = false; panes.setHidden(false) } }
+  const toggleSettings = () => {
+    if (settings) { leaveSettings(); return }
+    stood.current = panes.showing; panes.setHidden(true); setSettings(true)
+  }
+  useEffect(() => { if (settings && panes.showing) { stood.current = false; setSettings(false) } }, [panes.showing])   // eslint-disable-line react-hooks/exhaustive-deps
+  const pickTab = (b) => { if (b === 'settings') return; if (settings) leaveSettings(); setBox(b) }
+  // the rack's keys (racklist/hooks.js, altkeys.jsx)
+  useRackKeys({ onNew: () => write(), onClose: () => { const cur = panes.showing && panes.current(colInUse(panes)); if (cur) panes.leave(cur.id) } })
+  const keySheet = useAltKeys({ panes, split, showList, tabs: [BOXES, box, pickTab], onMenu: () => menu.setOpen((m) => !m) })
 
-  const loadMe = useCallback(() => getJson('me').then(setMe, (e) => setDenied(e.status === 403 ? tr('ml_denied') : tr('ml_failed', e.message))), [])
+  const loadMe = useCallback(() => getJson('me').then(setMe, (e) => {
+    if (e.status !== 403) { setDenied(tr('ml_failed', e.message)); return }
+    getJson('owner').then(setNaming, () => setDenied(tr('ml_denied')))
+  }), [])
   useEffect(() => { loadMe() }, [loadMe])
   // the search runs a moment after the typing stops
   useEffect(() => { const t = setTimeout(() => setQ(typed.trim()), 300); return () => clearTimeout(t) }, [typed])
@@ -586,6 +1115,8 @@ export default function App() {
     }, (e) => mine === seq.current && setDenied(tr('ml_failed', e.message)))
   }, [box, addr, q])
   useEffect(() => { if (me) load() }, [me && 1, load])   // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { keepAlive() }, [])
+  useEffect(() => onShownAgain(() => { loadMe(); load('', true) }), [loadMe, load])
 
   const fetchNow = async () => {
     setBusy(true)
@@ -602,57 +1133,68 @@ export default function App() {
     setBusy(false)
   }
 
+  if (naming) return <Owner got={naming} />
   if (denied) return <p className="rl-msg rl-bad">{denied}</p>
-  const cols = widths.sized(COLS, 4000).map((c) => ({ ...c, label: c.k === 'fav' ? '' : c.label || tr(`ml_c_${c.k}`) }))
+  const cols = widths.sized(COLS, 4000).map((c) => ({ ...c, label: c.k === 'info' ? tr('ml_h_marks') : c.label || tr(`ml_c_${c.k}`) }))
+  const rows = sortRows(filter.live ? (list || []).filter(filter.passes) : list || [], sort)
   if (!me) return <RackSkeleton cols={cols} />
   const st = me.status || {}
   const idOf = (t) => (t.draft ? `draft:${t.draft}` : `${t.account}:${t.thread}`)
   again.current = () => load('', true)        // after a change made here: no flash of 'loading'
-  const showEdit = panes.showing
-  // as the rack frame (racklist/list.js): editors on both sides share the room, the list steps out
-  const showList = !showEdit || (panes.cols.length < 2 && !panes.full)
   const shown = new Set(showEdit ? panes.cols.map((c) => panes.current(c)?.id) : [])
   const lay = paneLayout(panes, showList, showEdit)
   const ps = paneStyles(lay, split)
   const editorPane = (c, style) => {
     const etab = panes.current(c)
+    const inl = etab && !etab.kind ? inlineOf(drafts, etab.id) : undefined
+    const patch = (key) => (p) => setDrafts((ds) => (ds[key] ? { ...ds, [key]: { ...ds[key], ...p } } : ds))
+    const drop = () => setDrafts((ds) => without(ds, inl))
     return (
-      <div key={c} className="rl-pane rl-epane" data-col={c} onMouseDown={() => { if (c !== FULL) panes.setCol(c) }} style={showEdit ? style : { display: 'none' }}>
+      <div key={c} className="rl-pane rl-epane" data-col={c} tabIndex={-1} onMouseDown={() => { if (c !== FULL) panes.setCol(c) }} style={showEdit ? style : { display: 'none' }}>
         <RackPaneStrip panes={panes} col={c} name={(t) => (t.kind === 'write' ? drafts[t.id]?.subject : '')} />
         {etab && etab.kind === 'write' && drafts[etab.id] && (
           <div className="rl-edit" key={etab.id}>
-            <Compose id={etab.id} d={drafts[etab.id]} from={me.addresses} guard={panes.guard} onClose={() => panes.close(etab.id)} onChanged={() => again.current?.()}
-              set={(patch) => setDrafts((ds) => (ds[etab.id] ? { ...ds, [etab.id]: { ...ds[etab.id], ...patch } } : ds))} />
+            <Compose id={etab.id} d={drafts[etab.id]} from={me.addresses} guard={panes.guard} onClose={() => panes.close(etab.id)} onLeave={() => panes.leave(etab.id)} onChanged={() => again.current?.()}
+              set={patch(etab.id)} />
           </div>
         )}
-        {etab && etab.kind !== 'write' && <div className="rl-edit" key={etab.id}><Thread at={etab} box={etab.box} colors={me.tagColors} onWrite={write} onChanged={() => again.current?.()} onClose={() => panes.close(etab.id)} /></div>}
+        {etab?.kind === 'frame' && <RackFrame key={etab.src} src={etab.src} label={etab.label} />}
+        {etab && !etab.kind && <div className="rl-edit" key={etab.id}><Thread noLinks={me.further} openRecord={(l) => openRecord(l, etab.id)} openItem={(rid) => openMail(rid, etab.id)} at={etab} box={etab.box} active={c === FULL || c === colInUse(panes)} flip={c === LEFT} colors={me.tagColors} onWrite={(mid, mode) => write(mid, mode, etab.id)} onChanged={() => again.current?.()} onClose={() => panes.close(etab.id)} onLeave={() => panes.leave(etab.id)}
+          draft={inl} compose={(trail, flip) => <Compose key={inl} id={inl} d={drafts[inl]} set={patch(inl)} inline trail={trail} flip={flip} from={me.addresses}
+            guard={(_, fn) => panes.guard(etab.id, fn)} onClose={drop} onLeave={drop} onChanged={() => again.current?.()} />} /></div>}
       </div>
     )
   }
   const boxTabs = BOXES.map((b) => ({ id: b, label: tr(`ml_${b}`) }))
-  const newBtn = <button type="button" className="rl-btn rl-new" onClick={() => write()}>{tr('ml_new_btn')}</button>
+  const newBtn = <button type="button" className="rl-btn rl-new" title={tr('ml_tip_new')} onClick={() => write()}>{tr('ml_new_btn')}</button>
   const byAddr = box !== 'drafts'            // drafts are not kept by address
   // The rack frame (racklist service.jsx): title bar with the menu button and the boxes as tabs,
   // the menu column, the list beside what is open, and the foot with the status and the search.
   return (
     <div className="rl" style={brandStyle()}>
       <section className="rl-mod rl-mod-rail">
-        <RackBar box={barBox} spread={spread} open={menu.open} tabCount={boxTabs.length}
-          tools={panes.count > 0 && panes.hidden && <RackPaneTools panes={panes} />}
-          menu={<RackMenu m={menu} label={tr('rk_menu')} lit={!!addr && byAddr} beside={<BarIcon icon="plus" title={tr('ml_new')} onClick={() => write()} />} />}
+        <RackBar box={barBox} spread={spread} open={menu.open} tabCount={boxTabs.length + (settings ? 1 : 0)}
+          tools={<><RackReopen panes={panes} closed={panes.closed.filter((c) => !panes.tabs.some((t) => t.id === c.tab.id))} />{panes.count > 0 && panes.hidden && <RackPaneTools panes={panes} />}</>}
+          menu={<RackMenu m={menu} label={tr('rk_menu')} lit={!!addr && byAddr} beside={<>
+            <BarIcon icon="plus" title={tr('ml_new')} onClick={() => write()} />
+            {filter.mode ? <BarIcon icon="check" title={tr('rk_filter_apply')} n={filter.total} onClick={filter.apply} />
+              : <BarIcon icon="filter" title={tr(filter.on ? 'rk_filter_edit' : 'rk_filter_choose_hint')} lit={filter.on} n={filter.on ? filter.total : 0} onClick={filter.start} />}
+            {(filter.mode || filter.on) && <BarIcon icon="x" title={tr('rk_filter_off')} onClick={filter.clear} />}
+          </>} />}
           beforeReload={<button type="button" className="rl-reload" title={tr(busy ? 'ml_fetching' : 'ml_fetch')} disabled={busy} onClick={fetchNow}>
-            <KitIcon name="download-simple" size={17} className="rl-ic" /></button>}
-          last={me.admin && (
+            <KitIcon name="download-simple" size={IC} className="rl-ic" /></button>}
+          last={(
             <button type="button" className={`rl-reload${settings ? ' on' : ''}`} title={tr('ml_settings')} aria-pressed={settings}
-              onClick={() => setSettings((x) => !x)}><KitIcon name="gear-six" size={17} className="rl-ic" /></button>
+              onClick={toggleSettings}><KitIcon name="gear-six" size={IC} className="rl-ic" /></button>
           )}
-          tabs={<RackTabs tabs={boxTabs} active={box} fixed={BOXES} onPick={setBox} />} />
+          tabs={<RackTabs tabs={settings ? [...boxTabs, { id: 'settings', label: tr('ml_settings') }] : boxTabs} active={settings ? 'settings' : box}
+            fixed={BOXES} onPick={pickTab} onClose={leaveSettings} />} />
         <RackRail open={menu.open} groups={groups}>
           <MenuRow icon="gear-six" title={tr('rk_menu_service')}>
             {newBtn}
             <button type="button" className="rl-btn" disabled={busy} onClick={fetchNow}>{tr(busy ? 'ml_fetching' : 'ml_fetch')}</button>
             <button type="button" className="rl-btn" title={tr('rk_reload_service')} onClick={() => window.location.reload()}>{tr('rk_reload')}</button>
-            {me.admin && <button type="button" className={`rl-btn${settings ? ' on' : ''}`} onClick={() => setSettings((x) => !x)}>{tr('ml_settings')}</button>}
+            <button type="button" className={`rl-btn${settings ? ' on' : ''}`} onClick={toggleSettings}>{tr('ml_settings')}</button>
           </MenuRow>
           {/* What the title bar has while this column is shut. */}
           <MenuRow icon="tabs" title={tr('rk_menu_tabs')}>
@@ -673,27 +1215,37 @@ export default function App() {
         <div className="rl-body">
           {lay.left.map((c) => editorPane(c, ps.left))}
           {ps.before && <div {...ps.before} />}
-          {showList && <div className={`rl-pane ml-list${showEdit ? ' has-open' : ''}`} style={ps.list}>
-            {settings && <Settings me={me} onClose={() => setSettings(false)} onSaved={loadMe} />}
-            {!list ? <RackSkeleton cols={cols} /> : <RackTable cols={cols} onDrag={widths.drag('')}>
-              {(list || []).map((t, i) => (
+          {settings && <Settings me={me} onSaved={loadMe} />}
+          {showList && !settings && <div className={`rl-pane ml-list${showEdit ? ' has-open' : ''}`} style={ps.list}>
+            {!list ? <RackSkeleton cols={cols} /> : <RackTable cols={cols} onDrag={widths.drag('')} sort={sort} onSort={(k) => setSort((s) => bumpSort(s, k))}
+              facet={filter.tableFacet} lit={filter.lit}>
+              <FacetRows f={filter} />
+              <FilteredRows f={filter}>
+              {/* ponytail: sorts and filters the rows already here; a mail further down the box joins once it is loaded */}
+              {rows.map((t) => (
                 <RackRow key={`${t.account}:${t.thread}`} cols={cols} tone={{ date: 'dim' }}
                   className={`ml-row${t.unread ? ' unread' : ''}${shown.has(idOf(t)) ? ' on' : ''}`}
                   onClick={() => (t.draft ? openDraft(t) : panes.open({ id: idOf(t), label: t.subject || tr('ml_no_subject'), subject: t.subject, account: t.account, thread: t.thread, box }))}
                   cell={{
-                    num: i + 1,
-                    fav: !t.draft && (
-                      <button type="button" className={`ml-env${t.fav ? ' on' : ''}`} aria-pressed={!!t.fav} title={tr(t.fav ? 'ml_unfav' : 'ml_fav')}
-                        onClick={(e) => { e.stopPropagation(); fav(t) }}><KitIcon name={t.unread ? 'envelope' : 'envelope-open'} size={16} weight={t.fav ? 'fill' : undefined} /></button>
+                    // what the mail is, at a glance; each sign keeps its place, so they line up down the list
+                    info: !t.draft && (
+                      <span className="ml-info">
+                        <button type="button" className={`ml-star${t.fav ? ' on' : ''}`} aria-pressed={!!t.fav} title={tr(t.fav ? 'ml_unfav' : 'ml_fav')}
+                          onClick={(e) => { e.stopPropagation(); fav(t) }}><KitIcon name="star" size={IC_ROW} weight={t.fav ? 'fill' : undefined} /></button>
+                        <i className={t.unread ? 'ml-new' : undefined} title={tr(t.unread ? 'ml_i_unread' : 'ml_i_read')}><KitIcon name={t.unread ? 'envelope' : 'envelope-open'} size={IC_ROW} weight={t.unread ? 'fill' : undefined} /></i>
+                        <i title={tr(t.solo ? 'ml_i_solo' : 'ml_i_group') + (t.kind ? ` · ${tr(`ml_kind_${t.kind}`)}` : '')}><KitIcon name={t.solo ? 'user' : 'users'} size={IC_ROW} /></i>
+                        <i className="ml-in" data-w={t.count > 2 ? String(short(t.count)).length : undefined} title={t.count > 1 ? tr('ml_n_tip', t.count) : undefined}>{t.count > 1 && <><KitIcon name="chats" size={IC_ROW + 4} />{t.count > 2 && <b>{short(t.count)}</b>}</>}</i>
+                        <i className="ml-in" data-w={t.files > 1 ? String(short(t.files)).length : undefined} title={t.files > 0 ? tr('ml_i_files', t.files) : undefined}>{t.files > 0 && <><KitIcon name="attach" size={IC_ROW + 4} />{t.files > 1 && <b>{short(t.files)}</b>}</>}</i>
+                      </span>
                     ),
-                    who: <>{t.draft ? '' : nameOf(t.sender)}{t.count > 1 && <i className="ml-count"> {t.count}</i>}</>,
-                    to: String(t.recipients || '').split(',').map(nameOf).join(', '),
-                    kind: t.kind ? tr(`ml_kind_${t.kind}`) : '',
+                    who: t.draft ? '' : <Person who={t.sender} />,
+                    to: <Short to={t.recipients} cc={t.cc} />,
                     tags: (t.tags || []).map((g) => <span key={g} className="ml-tag" style={tagStyle(me.tagColors, g)}>{g}</span>),
-                    subject: <>{t.by && <i className="ml-count">[{t.by}] </i>}{t.attach && <i className="ml-clip" aria-label={tr('ml_files')}>📎 </i>}<span className="ml-subj">{t.subject || tr('ml_no_subject')}</span><i className="ml-snip"> — {t.snippet}</i></>,
+                    subject: <>{t.by && <i className="ml-count">[{t.by}] </i>}<span className="ml-subj">{t.subject || tr('ml_no_subject')}</span></>,
                     date: when(t.date),
                   }} />
               ))}
+              </FilteredRows>
               {list && !list.length && <p className="rl-msg">{tr(q ? 'ml_no_match' : 'ml_none')}</p>}
               {list && more && <p className="rl-msg"><button type="button" className="rl-btn" onClick={() => load(more)}>{tr('ml_more')}</button></p>}
             </RackTable>}
@@ -702,15 +1254,16 @@ export default function App() {
           {lay.right.map((c) => editorPane(c, ps.right))}
         </div>
         <footer className="rl-foot">
-          <FootFind inputRef={findRef} value={typed} onChange={setTyped} hint={tr('ml_search')} />
+          <FootFind inputRef={findRef} value={filter.mode ? filter.find : typed} onChange={filter.mode ? filter.setFind : setTyped} hint={tr('ml_search')} />
           <span className="rl-foot-note rl-foot-who" role="status">
             <span className="rl-foot-name">{tr('ml_title')}</span>
             {' · '}{st.error ? tr('ml_error', st.error) : st.at ? tr('ml_last', when(st.at, true)) : tr('ml_never')}
           </span>
           <span className="rl-sp" />
-          <span className="rl-mono">{list && list.length ? tr('rk_n_rows', list.length) : ''}</span>
+          <span className="rl-mono">{rows.length ? tr('rk_n_rows', rows.length) : ''}</span>
         </footer>
       </section>
+      {keySheet}
     </div>
   )
 }
