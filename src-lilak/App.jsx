@@ -7,17 +7,19 @@
  * (no scripts, no same-origin). Images load only after the reader presses the button.
  */
 import './strings.js'
-import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore, useMemo } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore, useMemo, useLayoutEffect } from 'react'
+import { createPortal } from 'react-dom'
 import { tr } from 'lilak-ui/i18n.jsx'
 import { Icon as KitIcon } from 'lilak-ui'
-import Select, { Combo } from 'lilak-ui/components/Select.jsx'
-import { frameKeys, useFacetFilter, FacetRows, FilteredRows, bumpSort, asSorts, bySome, RackTable, RackRow, RackTabs, RackBar, BarIcon, FootFind, useFindKey, useRackKeys, useAltKeys, colInUse, RackMenu, RackRail, MenuRow, useRackMenu, useEditorPanes, usePaneSplit, RackPaneStrip, RackPaneTools, RackReopen, paneLayout, paneStyles, FULL, LEFT, SettingCard, RackSwitch, RackField, McpRoute, PORTAL_BASE, authHeaders, brandStyle, useColumnWidths, IconButton, meClass, useMe, RackLinks, RackFrame, serviceColor, takeOpenRequest } from 'racklist'
+import Select, { Combo, List } from 'lilak-ui/components/Select.jsx'
+import { frameKeys, useFacetFilter, FacetRows, FilteredRows, bumpSort, asSorts, bySome, RackTable, RackRow, useSelection, RackTabs, RackBar, BarIcon, FootFind, useFindKey, useRackKeys, useAltKeys, colInUse, RackMenu, RackRail, MenuRow, useRackMenu, useEditorPanes, usePaneSplit, RackPaneStrip, RackReopen, paneLayout, paneStyles, FULL, LEFT, SettingCard, RackSwitch, RackField, McpRoute, PORTAL_BASE, authHeaders, brandStyle, useColumnWidths, IconButton, meClass, useMe, RackLinks, RackFrame, serviceColor, takeOpenRequest } from 'racklist'
 import { useMenuGroups } from 'racklist/menu.jsx'
 import { IC, IC_ROW } from 'racklist/iconsize.js'
 import { useTabSpread } from 'racklist/panes.jsx'
 import { keepAlive, load as stored, onShownAgain, save as store } from 'racklist/portal.js'
 import { RackSkeleton } from 'racklist/table.jsx'
 import { RackX, Ico } from 'racklist/iconbutton.jsx'
+import { press } from 'racklist/press.js'
 import { emailOf, loadPeople, namesakes, openPerson, opener, personOf, register, usePeople } from './people.js'
 import { fitText } from './fit.js'
 
@@ -25,13 +27,47 @@ const WRITE_ICON = { reply: 'reply', all: 'arrow-bend-double-up-left', forward: 
 
 const BOXES = ['inbox', 'sent', 'drafts', 'all', 'trash', 'junk']
 
+/** Actions of one kind behind one button, as wide as the info mark: pressed, they drop down like a record's links. */
+function ActGroup({ items, className = '', disabled }) {
+  const [open, setOpen] = useState(false)
+  const btn = useRef(null)
+  const menu = useRef(null)
+  useEffect(() => {
+    if (!open) return undefined
+    const esc = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setOpen(false) } }
+    window.addEventListener('keydown', esc, true)
+    return () => window.removeEventListener('keydown', esc, true)
+  }, [open])
+  const name = (i) => i.label.split(' — ')[0]      // the tips read "name — what it does"
+  const title = items.map(name).join(' · ')
+  return (
+    <>
+      <button ref={btn} type="button" className={`rl-btn rl-to ml-group ${className}${open ? ' on' : ''}`} title={title} aria-label={title}
+        aria-expanded={open} disabled={disabled} {...press(() => setOpen(!open))}>
+        <KitIcon name={items[0].icon} size={IC} /><KitIcon name="caret-down" size={IC_ROW} /></button>
+      {open && createPortal(
+        <List role="group" className="rl-links-list" anchor={btn} menu={menu} shut={() => setOpen(false)} n={items.length}>
+          {items.map((i) => <button type="button" key={i.icon} title={i.label} onClick={() => { setOpen(false); i.run() }}><KitIcon name={i.icon} size={IC} /><span>{name(i)}</span></button>)}
+        </List>, document.body)}
+    </>
+  )
+}
+
 async function api(path, opts = {}) {
   const r = await fetch(`${PORTAL_BASE}/api/${path}`, { ...opts, headers: { ...authHeaders(), ...(opts.headers || {}) } })
-  if (!r.ok) throw Object.assign(new Error(String(r.status)), { status: r.status })
+  if (!r.ok) {
+    // the name of what failed, when the backend gives one ("… (TimeoutError)."): the number alone says nothing
+    const why = (await r.json().catch(() => null))?.detail?.match?.(/\((\w+)\)\.?$/)?.[1]
+    throw Object.assign(new Error(why ? `${r.status} ${why}` : String(r.status)), { status: r.status })
+  }
   return r
 }
 const getJson = (path) => api(path).then((r) => r.json())
-const send = (path, method, body) => api(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then((r) => r.json())
+const send = (path, method, body) => api(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then((r) => {
+  // read or moved: the portal asks for the icon's number again now, not in a minute
+  if (path === 'mark' && window.top !== window) window.top.postMessage({ type: 'lilak:saved' }, window.location.origin)
+  return r.json()
+})
 const qs = (o) => Object.entries(o).filter(([, v]) => v !== '' && v != null).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&')
 const pad = (n) => String(n).padStart(2, '0')
 function when(iso, full) {
@@ -58,6 +94,52 @@ const DARK_IMG = '<style>img,video,svg image{filter:invert(1) hue-rotate(180deg)
 // a field's name in the info rows: its sign, then the word
 const Label = ({ icon, n, children }) => <div className="rl-fl"><KitIcon name={icon} size={IC_ROW} />{children}{n > 1 && <span className="rl-hint">{n}</span>}</div>
 
+// a recipient row's name: with several it folds the row to one line (mail.css .ml-shut), and starts folded
+function FoldLabel({ icon, n, children }) {
+  const [shut, setShut] = useState(true)
+  const ref = useRef(null)
+  // shut: the addresses that do not fit are put away from the first cut one, and "+n" says how many
+  useLayoutEffect(() => {
+    const value = ref.current?.nextElementSibling
+    if (!value) return undefined
+    const fit = () => {
+      const list = value.querySelector('.ml-people, .ml-names') || value
+      const items = [...list.querySelectorAll(list.matches('.ml-people') ? ':scope > .ml-chip, :scope > .ml-auth' : ':scope > *')]
+      items.forEach((e) => { e.style.display = '' })
+      delete list.dataset.more
+      if (!shut || value.contains(document.activeElement) || !items.length) return
+      const { right } = list.getBoundingClientRect()
+      if (items[items.length - 1].getBoundingClientRect().right <= right) return
+      const i = Math.max(1, items.findIndex((e) => e.getBoundingClientRect().right > right - 48))
+      items.slice(i).forEach((e) => { e.style.display = 'none' })
+      list.dataset.more = `+${items.length - i}`
+    }
+    const later = () => setTimeout(fit, 0)
+    const press = (e) => { if (e.target.dataset.more && !e.target.matches('.ml-people')) setShut(false) }   // the "+n" itself
+    const sized = new ResizeObserver(fit)
+    const changed = new MutationObserver(fit)
+    sized.observe(value)
+    changed.observe(value, { childList: true, subtree: true })
+    value.addEventListener('focusin', later)
+    value.addEventListener('focusout', later)
+    value.addEventListener('click', press)
+    fit()
+    return () => {
+      sized.disconnect(); changed.disconnect()
+      value.removeEventListener('focusin', later)
+      value.removeEventListener('focusout', later)
+      value.removeEventListener('click', press)
+    }
+  }, [shut, n > 1])   // eslint-disable-line react-hooks/exhaustive-deps
+  if (!(n > 1)) return <Label icon={icon}>{children}</Label>
+  const flip = () => setShut(!shut)
+  return (
+    <div ref={ref} className={`rl-fl ml-foldl${shut ? ' ml-shut' : ''}`} role="button" tabIndex={0} aria-expanded={!shut} title={tr('ml_tip_fold')}
+      onClick={flip} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); flip() } }}>
+      <KitIcon name={icon} size={IC_ROW} />{children}
+    </div>
+  )
+}
 const Nth = ({ p }) => (p.nth ? <sup className="ml-nth">{p.nth}</sup> : null)
 /* Someone authors knows wears note's person chip; anyone else is what the mail says. */
 const Person = ({ who, plain }) => {      // plain: inside a button of its own, where the chip is only shown
@@ -137,6 +219,55 @@ function Who({ line }) {
   )
 }
 
+// what an attached file can be shown as here, by its name alone. The type is ours, never the mail's:
+// an HTML or SVG must not open as a page of this site.
+const SHOWN = { pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' }
+const viewType = (name) => {
+  const ext = String(name).split('.').pop().toLowerCase()
+  return SHOWN[ext] || (/^(txt|md|csv|log|json|py|c|cpp|h|sh|tex|ya?ml)$/.test(ext) ? 'text/plain' : '')
+}
+function download(name, blob) {
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(blob)
+  a.download = name
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000)
+}
+/* Press a file: one we can show opens over the page, anything else is saved. `get` brings its bytes. */
+function useFiles(fail) {
+  const [seen, setSeen] = useState(null)
+  const open = async (name, get) => {
+    try {
+      const blob = await get()
+      const type = viewType(name)
+      if (!type || (type === 'text/plain' && blob.size > 1 << 20)) { download(name, blob); return }
+      setSeen({ name, type, blob, ...(type === 'text/plain' ? { text: await blob.text() } : { url: URL.createObjectURL(new Blob([blob], { type })) }) })
+    } catch { fail(tr('ml_save_failed')) }
+  }
+  return [open, seen && <FileView f={seen} onClose={() => setSeen(null)} />]
+}
+function FileView({ f, onClose }) {
+  useEffect(() => () => { if (f.url) URL.revokeObjectURL(f.url) }, [f.url])
+  useEffect(() => {
+    const key = (e) => { if (e.key === 'Escape') { e.stopPropagation(); onClose() } }
+    window.addEventListener('keydown', key, true)
+    return () => window.removeEventListener('keydown', key, true)
+  })
+  return createPortal(
+    <div className="ml-view" role="dialog" aria-label={f.name}>
+      <div className="ml-view-bar">
+        <span>{f.name}</span>
+        <button type="button" className="rl-btn" onClick={() => download(f.name, f.blob)}>{tr('ml_download')}</button>
+        <button type="button" className="rl-btn" autoFocus onClick={onClose}>{tr('ml_close')}</button>
+      </div>
+      {f.text != null ? <pre className="ml-view-body">{f.text}</pre>
+        : f.type === 'application/pdf' ? <iframe className="ml-view-body" title={f.name} src={f.url} />
+          : <div className="ml-view-body"><img src={f.url} alt={f.name} /></div>}
+    </div>, document.body)
+}
+const fromMail = (mid, n) => async () => (await api(`message/${mid}/file/${n}`)).blob()
+const fromData = (data) => async () => new Blob([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))])
+
 function Message({ m, n, of, one }) {
   const dark = useSyncExternalStore(watchDark, isDark)
   const [body, setBody] = useState(null)
@@ -147,18 +278,15 @@ function Message({ m, n, of, one }) {
     getJson(`message/${m.id}?images=${images ? 1 : 0}`).then((b) => live && setBody(b), (e) => live && setErr(tr('ml_failed', e.message)))
     return () => { live = false }
   }, [open, images, m.id])
-  const save = async (f) => {
-    try {
-      const blob = await (await api(`message/${m.id}/file/${f.n}`)).blob()
-      const a = document.createElement('a')
-      a.href = URL.createObjectURL(blob)
-      a.download = f.name
-      a.click()
-      setTimeout(() => URL.revokeObjectURL(a.href), 1000)
-    } catch { setErr(tr('ml_save_failed')) }
-  }
+  const [openFile, viewer] = useFiles(setErr)
+  const files = body?.files.length > 0 && body.files.map((f) => (
+    <button key={f.n} type="button" className="rl-btn ml-file" title={tr(viewType(f.name) ? 'ml_tip_open' : 'ml_download')} onClick={() => openFile(f.name, fromMail(m.id, f.n))}>
+      {f.name} <i className="rl-hint">{size(f.size)}</i>
+    </button>
+  ))
   return (
     <article className="ml-msg">
+      {viewer}
       <div className="ml-msg-head">
         <span className="ml-who"><b className="ml-no">{n}/{of}</b> <Person who={m.sender} /></span>
         <span className="ml-when">{when(m.date, true)}</span>
@@ -168,9 +296,10 @@ function Message({ m, n, of, one }) {
           {/* as a rack record (rack.css .rl-rec): a name, then what it is */}
           <div className="ml-fold"><div><div className="rl-rec">
             <Label icon="send">{tr('ml_c_who')}</Label><Who line={m.sender} />
-            <Label icon="envelope-simple" n={pieces(m.recipients).length}>{tr('ml_to')}</Label><Who line={m.recipients} />
-            {m.cc && <><Label icon="users" n={pieces(m.cc).length}>{tr('ml_cc')}</Label><Who line={m.cc} /></>}
+            <FoldLabel icon="envelope-simple" n={pieces(m.recipients).length}>{tr('ml_to')}</FoldLabel><Who line={m.recipients} />
+            {m.cc && <><FoldLabel icon="users" n={pieces(m.cc).length}>{tr('ml_cc')}</FoldLabel><Who line={m.cc} /></>}
             {one && <><Label icon="calendar">{tr('ml_c_date')}</Label><div className="rl-fv">{when(m.date, true)}</div></>}
+            {files && <><Label icon="attach">{tr('ml_files')}</Label><div className="rl-fv ml-files">{files}</div></>}
           </div></div></div>
           {err && <p className="rl-msg rl-bad">{err}</p>}
           {!body && !err && <p className="rl-msg">{tr('ml_loading')}</p>}
@@ -191,14 +320,10 @@ function Message({ m, n, of, one }) {
               ? <details key={i} className="ml-q"><summary title={tr('ml_quote')}>⋯</summary>{t}</details>
               : t)}</pre>
           )}
-          {body && body.files.length > 0 && (
+          {files && (
             <div className="ml-files">
               <span className="rl-hint">{tr('ml_files')}</span>
-              {body.files.map((f) => (
-                <button key={f.n} type="button" className="rl-btn ml-file" title={f.type} onClick={() => save(f)}>
-                  {f.name} <i className="rl-hint">{size(f.size)}</i>
-                </button>
-              ))}
+              {files}
             </div>
           )}
         </div>
@@ -285,6 +410,11 @@ function Thread({ noLinks, at, box, colors, active, flip, draft, compose, onWrit
     const off = onShownAgain(read)
     return () => { live = false; window.removeEventListener('focus', read); off() }
   }, [rid])
+  useEffect(() => {                                    // what went wrong goes by itself, or at a press
+    if (!err || !msgs) return undefined
+    const t = setTimeout(() => setErr(''), 8000)
+    return () => clearTimeout(t)
+  }, [err, msgs])
   const link = ({ linked: next }) => { setLinked(next); send('linked', 'PUT', { id: rid, linked: next }).catch((e) => setErr(tr('ml_failed', e.message))) }
   if (!msgs) return <p className={`rl-msg${err ? ' rl-bad' : ''}`}>{err || tr('ml_loading')}</p>
   if (!msgs.length) return <p className="rl-msg">{tr('ml_none')}</p>     // a tab kept from before, its mail since gone
@@ -327,7 +457,7 @@ function Thread({ noLinks, at, box, colors, active, flip, draft, compose, onWrit
             }}><div style={fly || undefined}>
             {msgs.map((m, i) => (
               <button key={m.id} type="button" className={`ml-step${!writing && m.id === cur.id ? ' on' : ''}${m.unread ? ' unread' : ''}`} aria-current={!writing && m.id === cur.id}
-                onClick={() => setSel(m.id)}><b>{i + 1}</b><span><Person who={m.sender} plain /></span><i>{when(m.date)}</i></button>
+                onClick={() => setSel(m.id)}><b>{i + 1}{m.attach && <em className="ml-clip" title={tr('ml_files')}><KitIcon name="attach" size={IC_ROW} /></em>}</b><span><Person who={m.sender} plain /></span><i>{when(m.date)}</i></button>
             ))}
             {draft && (
               <button type="button" className={`ml-step${writing ? ' on' : ''}`} aria-current={writing} title={tr('ml_draft_step')}
@@ -349,23 +479,24 @@ function Thread({ noLinks, at, box, colors, active, flip, draft, compose, onWrit
         <div className="ml-top-acts">
           {/* while the bin asks, only its two answers stand */}
           {!sure && <>
-            {!solo && ['reply', 'all', 'forward'].map((mode) => (
-              <IconButton icon={WRITE_ICON[mode]} title={tr(`ml_tip_${mode}`)} key={mode} className="ml-answer" onClick={() => answer(mode)} />
-            ))}
-            {box !== 'trash' && box !== 'junk' && inInbox && <IconButton icon="box-arrow-down" title={tr('ml_tip_archive')} disabled={busy} onClick={() => act('archive', box === 'inbox')} />}
-            {!inInbox && <IconButton icon="tray-arrow-down" title={tr('ml_tip_inbox')} disabled={busy} onClick={() => act('inbox', box === 'trash' || box === 'junk')} />}
+            {!solo && <ActGroup className="ml-answer" items={['reply', 'all', 'forward'].map((mode) => ({ icon: WRITE_ICON[mode], label: tr(`ml_tip_${mode}`), run: () => answer(mode) }))} />}
+            <ActGroup disabled={busy} items={[
+              box !== 'trash' && box !== 'junk' && inInbox && { icon: 'box-arrow-down', label: tr('ml_tip_archive'), run: () => act('archive', box === 'inbox') },
+              !inInbox && { icon: 'tray-arrow-down', label: tr('ml_tip_inbox'), run: () => act('inbox', box === 'trash' || box === 'junk') },
+              { icon: 'envelope-simple', label: tr('ml_tip_unread'), run: () => act('unread', true) },   // closes: a mail left open would be read again when drawn anew
+            ].filter(Boolean)} />
             {!noLinks && <RackLinks fields={[]} rec={{ id: rid, linked: linked || [] }} patch={link} ctx={{ openRecord, openItem, say: setErr }}
               me={linked ? { id: rid, label: cur.subject || at.subject || tr('ml_no_subject') } : undefined} />}
-            <IconButton icon="envelope-simple" title={tr('ml_tip_unread')} disabled={busy} onClick={() => act('unread', false)} />
             <IconButton icon="close" title={tr('ml_close')} onClick={onLeave} />
           </>}
           {box !== 'trash' && (sure
             ? <><button type="button" className="rl-btn rl-danger" disabled={busy} onClick={() => act('trash', true)}>{tr('ml_trash_yes')}</button>
               <button type="button" className="rl-btn" onClick={() => setSure(false)}>{tr('ml_send_back2')}</button></>
             : <IconButton icon="trash" className="rl-danger" title={tr('ml_tip_trash')} disabled={busy} onClick={() => setSure(true)} />)}
-          {err && <span className="rl-warn" role="status">{err}</span>}
         </div>
       </div>
+      {/* a line of its own under the title row: there it is not clipped, nor pushes the title away */}
+      {err && <button type="button" className="ml-err" role="status" title={tr('ml_close')} onClick={() => setErr('')}>{err} ✕</button>}
       <div className="ml-main">
         {trail}
         {/* beside the trail, so it starts right under the title row */}
@@ -576,6 +707,42 @@ function Compose({ id, d, set, from, onClose, onLeave, guard, onChanged, inline,
     if (d.did) await api(`drafts/${d.did}`, { method: 'DELETE' }).catch(() => {})
     onChanged(); onClose()
   }
+  const latest = useRef(null)      // reading a file takes a moment: added to what is there then
+  latest.current = { own: d.own, rev: d.rev || 0 }
+  const attach = async (files) => {
+    try {
+      const got = await Promise.all(files.map(async (f) => ({ name: f.name, type: f.type, size: f.size, data: await b64(f) })))
+      set({ own: [...latest.current.own, ...got], rev: latest.current.rev + 1, sure: false, say: '' })
+    } catch { set({ say: tr('ml_file_failed') }) }
+  }
+  const addFiles = (e) => { const files = [...e.target.files]; e.target.value = ''; attach(files) }
+  // files dragged onto the body of a mail being written are attached to it
+  const [over, setOver] = useState(false)
+  const box = useRef(null)
+  const [openFile, viewer] = useFiles((say) => set({ say }))
+  useEffect(() => {
+    if (d.phase !== 'edit') return undefined
+    const files = (e) => [...(e.dataTransfer?.types || [])].includes('Files')
+    const body = (e) => e.target.closest?.('.ml-rich')
+    const mine = (e) => !!box.current?.contains(body(e))
+    // a file let go anywhere but a body is not opened by the browser in place of the page
+    const move = (e) => {
+      if (!files(e)) return
+      e.preventDefault()
+      if (!body(e)) e.dataTransfer.dropEffect = 'none'
+      setOver(mine(e))
+    }
+    const stop = (e) => { if (!e.relatedTarget) setOver(false) }
+    const drop = (e) => {
+      setOver(false)
+      if (!files(e)) return
+      e.preventDefault()
+      if (mine(e)) attach([...e.dataTransfer.files])
+    }
+    const on = [['dragenter', move], ['dragover', move], ['dragleave', stop], ['dragend', stop], ['drop', drop]]
+    on.forEach(([k, f]) => window.addEventListener(k, f))
+    return () => on.forEach(([k, f]) => window.removeEventListener(k, f))
+  }, [d.phase])   // eslint-disable-line react-hooks/exhaustive-deps
   if (!d.loaded) return <p className="rl-msg">{tr('ml_loading')}</p>
   if (d.phase === 'gone') return <p className="rl-msg rl-bad">{d.say}</p>
   const edit = d.phase === 'edit'
@@ -593,11 +760,6 @@ function Compose({ id, d, set, from, onClose, onLeave, guard, onChanged, inline,
     const was = block(d.from), now = block(from)
     chg({ from, sigAt: (d.sigAt || 0) + 1, text: swap(d.text || '', was, now), html: d.html ? swap(d.html, escapeText(was), escapeText(now)) : '' })
   }
-  const addFiles = async (e) => {
-    const got = await Promise.all([...e.target.files].map(async (f) => ({ name: f.name, type: f.type, size: f.size, data: await b64(f) })))
-    e.target.value = ''
-    chg({ own: [...d.own, ...got] })
-  }
   // one press sends: the draft is kept first (a reload while it waits finds it), then it waits and can be called back
   const go = async () => {
     set({ say: '', busy: true })
@@ -614,11 +776,24 @@ function Compose({ id, d, set, from, onClose, onLeave, guard, onChanged, inline,
     if (r.cancelled) set({ phase: 'edit', say: tr('ml_send_cancelled') })
   }
   const people_ = (k, label, icon) => (<>
-    <Label icon={icon}>{label}</Label>
+    <FoldLabel icon={icon} n={pieces(d[k]).length}>{label}</FoldLabel>
     <div className="rl-fv ml-full"><People label={label} value={d[k]} disabled={!edit} onChange={(v) => chg({ [k]: v })} /></div>
   </>)
+  // the attached files stand with the details when they are shown, else under the text
+  const filesRow = ((d.files || []).length > 0 || d.own.length > 0) && <><Label icon="attach">{tr('ml_files')}</Label><div className="rl-fv ml-files">
+        {(d.files || []).map((f) => (
+          <span key={`o${f.n}`} className="ml-w-file"><input type="checkbox" aria-label={f.name} disabled={!edit} checked={d.keep.includes(f.n)}
+            onChange={(e) => chg({ keep: e.target.checked ? [...d.keep, f.n] : d.keep.filter((n) => n !== f.n) })} />
+            <button type="button" className="ml-open" title={tr(viewType(f.name) ? 'ml_tip_open' : 'ml_download')} onClick={() => openFile(f.name, fromMail(d.forward_of, f.n))}>{f.name}</button> <i className="rl-hint">{size(f.size)}</i></span>
+        ))}
+        {d.own.map((f, i) => (
+          <span key={`n${i}`} className="ml-w-file"><button type="button" className="ml-open" title={tr(viewType(f.name) ? 'ml_tip_open' : 'ml_download')} onClick={() => openFile(f.name, fromData(f.data))}>{f.name}</button> <i className="rl-hint">{size(f.size)}</i>
+            {edit && <RackX aria-label={tr('ml_file_drop', f.name)} onClick={() => chg({ own: d.own.filter((_, k) => k !== i) })} />}</span>
+        ))}
+      </div></>
   return (
-    <div className={`ml-write${info ? '' : ' ml-bare'}${flip ? ' ml-flip' : ''}`}>
+    <div ref={box} className={`ml-write${info ? '' : ' ml-bare'}${flip ? ' ml-flip' : ''}${over && edit ? ' ml-over' : ''}`}>
+      {viewer}
       {/* the same title row as an open mail's: the info mark shows the fields, the buttons stand at its end */}
       <div className="ml-top">
         <button type="button" className={`ml-mark${info ? ' on' : ''}`} aria-pressed={info} aria-label={tr(info ? 'ml_info_on' : 'ml_info_off')}
@@ -649,8 +824,9 @@ function Compose({ id, d, set, from, onClose, onLeave, guard, onChanged, inline,
         <div className="ml-fold"><div><div className="rl-rec">
           {[['send', 'ml_c_who', d.from], ['envelope-simple', 'ml_to', d.to], ['users', 'ml_cc', d.cc], ['eye', 'ml_bcc', d.bcc], ['note', 'ml_c_subject', d.subject]]
             .filter(([, k, v]) => v || k === 'ml_c_subject').map(([icon, k, v]) => (
-              <Fragment key={k}><Label icon={icon} n={k === 'ml_c_subject' ? 0 : pieces(v).length}>{tr(k)}</Label><div className="rl-fv">{k === 'ml_c_subject' ? v || tr('ml_no_subject') : <People_ line={v} />}</div></Fragment>
+              <Fragment key={k}><FoldLabel icon={icon} n={k === 'ml_c_subject' ? 0 : pieces(v).length}>{tr(k)}</FoldLabel><div className="rl-fv">{k === 'ml_c_subject' ? v || tr('ml_no_subject') : <People_ line={v} />}</div></Fragment>
             ))}
+          {filesRow}
         </div></div></div>
         <div className="ml-w-text ml-w-sent">{d.text}</div>
       </> : <>
@@ -666,19 +842,11 @@ function Compose({ id, d, set, from, onClose, onLeave, guard, onChanged, inline,
         {people_('bcc', tr('ml_bcc'), 'eye')}
         <Label icon="note">{tr('ml_c_subject')}</Label>
         <div className="rl-fv ml-full"><input className="ml-fill" aria-label={tr('ml_c_subject')} value={d.subject || ''} disabled={!edit} onChange={put('subject')} spellCheck={false} autoComplete="off" /></div>
+        {filesRow}
       </div></div></div>
       <Rich key={d.sigAt || 0} html={d.html} text={d.text} auto={inline} label={tr('ml_body')} onChange={chg} />
       </>}
-      {((d.files || []).length > 0 || d.own.length > 0) && <div className="rl-rec ml-w-files"><Label icon="attach">{tr('ml_files')}</Label><div className="rl-fv ml-files">
-        {(d.files || []).map((f) => (
-          <label key={`o${f.n}`} className="ml-w-file"><input type="checkbox" disabled={!edit} checked={d.keep.includes(f.n)}
-            onChange={(e) => chg({ keep: e.target.checked ? [...d.keep, f.n] : d.keep.filter((n) => n !== f.n) })} /> {f.name} <i className="rl-hint">{size(f.size)}</i></label>
-        ))}
-        {d.own.map((f, i) => (
-          <span key={`n${i}`} className="ml-w-file">{f.name} <i className="rl-hint">{size(f.size)}</i>
-            {edit && <RackX aria-label={tr('ml_file_drop', f.name)} onClick={() => chg({ own: d.own.filter((_, k) => k !== i) })} />}</span>
-        ))}
-      </div></div>}
+      {filesRow && <div className="rl-rec ml-w-files">{filesRow}</div>}
         </div>
       </div>
     </div>
@@ -869,7 +1037,7 @@ function Accounts({ onSaved }) {
             ? <span className="rl-hint">{tr('ml_ac_keychain')}</span>
             : <input className="rl-in" style={{ width: '18ch' }} type="password" value={r.password || ''} autoComplete="new-password"
                 placeholder={tr(r.has_password ? 'ml_ac_pw_kept' : 'ml_ac_pw')} aria-label={tr('ml_ac_pw')} onChange={(e) => put(i, { password: e.target.value })} />}
-          <button type="button" className="rl-btn rl-go" onClick={() => save(i)}>{tr('ml_save')}</button>
+          <button type="button" className="rl-btn rl-big rl-go" onClick={() => save(i)}><KitIcon name="save" size={IC} />{tr('ml_save')}</button>
           {r.sure
             ? <><button type="button" className="rl-btn rl-warn" onClick={() => cut(i)}>{tr('ml_ac_cut_yes')}</button>
               <button type="button" className="rl-btn" onClick={() => put(i, { sure: false })}>{tr('ml_send_back2')}</button></>
@@ -922,6 +1090,7 @@ const sortRows = (rows, sort) => (asSorts(sort).length ? [...rows].sort((a, b) =
 const NOROWS = []
 
 const COLS = [
+  { k: 'chk', w: 26, min: 26, fix: true },
   { k: 'info', w: 118, min: 118 },
   { k: 'date', w: 104, min: 70 },
   { k: 'who', w: 130, min: 70 },
@@ -1133,13 +1302,31 @@ export default function App() {
     setBusy(false)
   }
 
+  const rows = sortRows(filter.live ? (list || []).filter(filter.passes) : list || [], sort)
+  const idOf = (t) => (t.draft ? `draft:${t.draft}` : `${t.account}:${t.thread}`)
+  const { picked, hit, all: allPicked, some: somePicked, toggleAll, clear: clearPicked } = useSelection(rows.map((t) => ({ id: idOf(t) })))
+  const [bulkSure, setBulkSure] = useState(false)     // the bin was pressed once
+  const [bulkSaid, setBulkSaid] = useState('')
+  useEffect(() => { clearPicked(); setBulkSaid('') }, [box, addr, q, clearPicked])
+  useEffect(() => { setBulkSure(false) }, [picked])
+  // one thing done to every picked row (only those on screen)
+  const bulk = async (action) => {
+    const these = rows.filter((t) => picked.has(idOf(t)))
+    setBusy(true); setBulkSure(false); setBulkSaid('')
+    try {
+      if (box === 'drafts') for (const t of these) await api(`drafts/${t.draft}`, { method: 'DELETE' })
+      else await send('mark', 'POST', { action, threads: these.map((t) => ({ account: t.account, thread: t.thread })) })
+      if (action === 'trash' || action === 'archive' || action === 'inbox') these.forEach((t) => { if (panes.tabs.some((x) => x.id === idOf(t))) panes.close(idOf(t)) })
+      clearPicked()
+    } catch (e) { setBulkSaid(tr('ml_mark_failed', e.message)) }
+    setBusy(false)
+    load('', true)
+  }
   if (naming) return <Owner got={naming} />
   if (denied) return <p className="rl-msg rl-bad">{denied}</p>
   const cols = widths.sized(COLS, 4000).map((c) => ({ ...c, label: c.k === 'info' ? tr('ml_h_marks') : c.label || tr(`ml_c_${c.k}`) }))
-  const rows = sortRows(filter.live ? (list || []).filter(filter.passes) : list || [], sort)
   if (!me) return <RackSkeleton cols={cols} />
   const st = me.status || {}
-  const idOf = (t) => (t.draft ? `draft:${t.draft}` : `${t.account}:${t.thread}`)
   again.current = () => load('', true)        // after a change made here: no flash of 'loading'
   const shown = new Set(showEdit ? panes.cols.map((c) => panes.current(c)?.id) : [])
   const lay = paneLayout(panes, showList, showEdit)
@@ -1165,6 +1352,7 @@ export default function App() {
       </div>
     )
   }
+  const nPicked = rows.filter((t) => picked.has(idOf(t))).length
   const boxTabs = BOXES.map((b) => ({ id: b, label: tr(`ml_${b}`) }))
   const newBtn = <button type="button" className="rl-btn rl-new" title={tr('ml_tip_new')} onClick={() => write()}>{tr('ml_new_btn')}</button>
   const byAddr = box !== 'drafts'            // drafts are not kept by address
@@ -1173,20 +1361,25 @@ export default function App() {
   return (
     <div className="rl" style={brandStyle()}>
       <section className="rl-mod rl-mod-rail">
-        <RackBar box={barBox} spread={spread} open={menu.open} tabCount={boxTabs.length + (settings ? 1 : 0)}
-          tools={<><RackReopen panes={panes} closed={panes.closed.filter((c) => !panes.tabs.some((t) => t.id === c.tab.id))} />{panes.count > 0 && panes.hidden && <RackPaneTools panes={panes} />}</>}
-          menu={<RackMenu m={menu} label={tr('rk_menu')} lit={!!addr && byAddr} beside={<>
+        <RackBar box={barBox} spread={spread} open={menu.open}
+          menu={<RackMenu m={menu} label={tr('rk_menu')} lit={(!!addr && byAddr) || (panes.count > 0 && panes.hidden)} beside={<>
             <BarIcon icon="plus" title={tr('ml_new')} onClick={() => write()} />
             {filter.mode ? <BarIcon icon="check" title={tr('rk_filter_apply')} n={filter.total} onClick={filter.apply} />
               : <BarIcon icon="filter" title={tr(filter.on ? 'rk_filter_edit' : 'rk_filter_choose_hint')} lit={filter.on} n={filter.on ? filter.total : 0} onClick={filter.start} />}
             {(filter.mode || filter.on) && <BarIcon icon="x" title={tr('rk_filter_off')} onClick={filter.clear} />}
+            {nPicked > 0 && !settings && <span className="ml-bulk">
+              {box !== 'drafts' && <>
+                {box === 'inbox' && <BarIcon icon="box-arrow-down" title={tr('ml_tip_archive')} disabled={busy} onClick={() => bulk('archive')} />}
+                {(box === 'trash' || box === 'junk') && <BarIcon icon="tray-arrow-down" title={tr('ml_tip_inbox')} disabled={busy} onClick={() => bulk('inbox')} />}
+                <BarIcon icon="envelope-open" title={tr('ml_tip_read')} disabled={busy} onClick={() => bulk('read')} />
+                <BarIcon icon="envelope-simple" title={tr('ml_tip_unread')} disabled={busy} onClick={() => bulk('unread')} />
+              </>}
+              {box !== 'trash' && (bulkSure
+                ? <><button type="button" className="rl-btn rl-danger" disabled={busy} onClick={() => bulk('trash')}>{tr(box === 'drafts' ? 'ml_drop_n' : 'ml_trash_n', nPicked)}</button>
+                  <button type="button" className="rl-btn" onClick={() => setBulkSure(false)}>{tr('ml_send_back2')}</button></>
+                : <BarIcon icon="trash" n={nPicked} title={tr(box === 'drafts' ? 'ml_tip_drop_n' : 'ml_tip_trash')} disabled={busy} onClick={() => setBulkSure(true)} />)}
+            </span>}
           </>} />}
-          beforeReload={<button type="button" className="rl-reload" title={tr(busy ? 'ml_fetching' : 'ml_fetch')} disabled={busy} onClick={fetchNow}>
-            <KitIcon name="download-simple" size={IC} className="rl-ic" /></button>}
-          last={(
-            <button type="button" className={`rl-reload${settings ? ' on' : ''}`} title={tr('ml_settings')} aria-pressed={settings}
-              onClick={toggleSettings}><KitIcon name="gear-six" size={IC} className="rl-ic" /></button>
-          )}
           tabs={<RackTabs tabs={settings ? [...boxTabs, { id: 'settings', label: tr('ml_settings') }] : boxTabs} active={settings ? 'settings' : box}
             fixed={BOXES} onPick={pickTab} onClose={leaveSettings} />} />
         <RackRail open={menu.open} groups={groups}>
@@ -1198,6 +1391,7 @@ export default function App() {
           </MenuRow>
           {/* What the title bar has while this column is shut. */}
           <MenuRow icon="tabs" title={tr('rk_menu_tabs')}>
+            <RackReopen panes={panes} closed={panes.closed.filter((c) => !panes.tabs.some((t) => t.id === c.tab.id))} />
             <button type="button" data-spread className={`rl-btn${spread.all ? ' on' : ''}`} disabled={!spread.all && !spread.over}
               aria-expanded={spread.all} title={tr(spread.all ? 'rk_tabs_one_row' : 'rk_tabs_all')} onClick={() => spread.setAll((a) => !a)}>{tr(spread.all ? 'rk_menu_tabs_one' : 'rk_menu_tabs_all')}</button>
             {panes.count > 0 && panes.hidden && (
@@ -1218,15 +1412,19 @@ export default function App() {
           {settings && <Settings me={me} onSaved={loadMe} />}
           {showList && !settings && <div className={`rl-pane ml-list${showEdit ? ' has-open' : ''}`} style={ps.list}>
             {!list ? <RackSkeleton cols={cols} /> : <RackTable cols={cols} onDrag={widths.drag('')} sort={sort} onSort={(k) => setSort((s) => bumpSort(s, k))}
-              facet={filter.tableFacet} lit={filter.lit}>
+              facet={filter.tableFacet} lit={filter.lit}
+              head={filter.mode ? null : { all: allPicked, some: somePicked, onAll: toggleAll }}>
               <FacetRows f={filter} />
               <FilteredRows f={filter}>
               {/* ponytail: sorts and filters the rows already here; a mail further down the box joins once it is loaded */}
-              {rows.map((t) => (
+              {rows.map((t, i) => (
                 <RackRow key={`${t.account}:${t.thread}`} cols={cols} tone={{ date: 'dim' }}
-                  className={`ml-row${t.unread ? ' unread' : ''}${shown.has(idOf(t)) ? ' on' : ''}`}
-                  onClick={() => (t.draft ? openDraft(t) : panes.open({ id: idOf(t), label: t.subject || tr('ml_no_subject'), subject: t.subject, account: t.account, thread: t.thread, box }))}
+                  className={`ml-row rl-hit${t.unread ? ' unread' : ''}${picked.has(idOf(t)) ? ' on' : ''}${shown.has(idOf(t)) ? ' rl-edited' : ''}`}
+                  // as a rack table: a press picks (shift: the range), the right button opens
+                  onClick={(e) => hit(i, e.shiftKey)}
+                  onContextMenu={(e) => { e.preventDefault(); if (t.draft) openDraft(t); else panes.open({ id: idOf(t), label: t.subject || tr('ml_no_subject'), subject: t.subject, account: t.account, thread: t.thread, box }) }}
                   cell={{
+                    chk: <input type="checkbox" checked={picked.has(idOf(t))} tabIndex={-1} readOnly aria-label={tr('rk_select_x', t.subject || tr('ml_no_subject'))} />,
                     // what the mail is, at a glance; each sign keeps its place, so they line up down the list
                     info: !t.draft && (
                       <span className="ml-info">

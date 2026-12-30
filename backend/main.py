@@ -22,6 +22,7 @@ import datetime
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -527,6 +528,16 @@ def threads(box: str = "inbox", addr: str = "", q: str = "", before: str = "", l
     return {"threads": out, "more": out[-1]["date"] if len(rows) > limit else ""}
 
 
+@app.get("/api/badge")
+def badge(_: dict = Depends(allowed)) -> dict:
+    """The number on the service's icon: conversations in the inbox with a mail not read."""
+    where, p = _where("inbox", "", "")
+    with _db() as db:
+        (n,) = db.execute(f"SELECT count(*) FROM (SELECT 1 FROM message m WHERE {where} AND m.flags NOT LIKE '%\\Seen%' "
+                          "GROUP BY m.account, m.thread)", p).fetchone()
+    return {"count": n}
+
+
 @app.get("/api/thread")
 def thread(account: str, thread: str, box: str = "inbox", _: dict = Depends(allowed)) -> dict:
     role = BOXES.get(box, BOXES["inbox"])[0]
@@ -568,7 +579,8 @@ def message_text(mid: int, _: dict = Depends(allowed)) -> dict:
     text, htm, files = _raw(mid)
     if htm is not None and not (text or "").strip():
         text = mailparse.clean_html(htm, False, files)[1]
-    return {"text": text or "", "files": [f["name"] for f in files if not f["cid"]]}
+    shown = [f for f in files if not f["cid"]]
+    return {"text": text or "", "files": [f["name"] for f in shown], "ns": [f["n"] for f in shown]}
 
 
 @app.middleware("http")
@@ -683,7 +695,11 @@ def _go(oid):
                     with _db() as db:
                         sync.take(db, kept, sent=True)
                 else:
-                    send.keep_copy(next(a for a in accts if a.get("imap_host")), kept)
+                    box = next(a for a in accts if a.get("imap_host"))
+                    # Written to the box itself: the mail arrives there and Gmail marks it both received and sent.
+                    # A copy put in first (same Message-ID) kept it out of the inbox.
+                    if str(box.get("user", "")).lower() not in {a.lower() for a in json.loads(rcpt)}:
+                        send.keep_copy(box, kept)
             except Exception as e:
                 err = f"copy:{type(e).__name__}"
     except send.Refused as e:
@@ -1071,13 +1087,20 @@ def mark(body: dict = Body(...), me: dict = Depends(allowed)) -> dict:
         ids = sorted({int(i) for i in body.get("ids") or []})[:500]
     except (TypeError, ValueError):
         raise HTTPException(400, "메일 번호가 아닙니다.") from None
-    at = body.get("thread")                     # a whole conversation, named from the list
-    if isinstance(at, dict):
+    # whole conversations, named from the list: one (`thread`), or the ones picked (`threads`)
+    ats = body.get("threads") if isinstance(body.get("threads"), list) else [body.get("thread")]
+    ats = [a for a in ats if isinstance(a, dict)]
+    if ats:
+        ids = []
         with _db() as db:
-            got = [i for (i,) in db.execute(
-                "SELECT m.id FROM message m JOIN folder f ON f.account=m.account AND f.name=m.folder AND f.role='all' "
-                "WHERE m.account=? AND m.thread=? ORDER BY m.internaldate", (str(at.get("account")), str(at.get("thread"))))]
-        ids = sorted(got[-1:] if action in ("star", "unread") else got)   # a star, or unread, goes on the newest mail, as in Gmail
+            for at in ats:
+                got = [i for (i,) in db.execute(
+                    "SELECT m.id FROM message m JOIN folder f ON f.account=m.account AND f.name=m.folder AND f.role='all' "
+                    "WHERE m.account=? AND m.thread=? ORDER BY m.internaldate", (str(at.get("account")), str(at.get("thread"))))]
+                ids += got[-1:] if action in ("star", "unread") else got   # a star, or unread, goes on the newest mail, as in Gmail
+        if len(ids) > 500:                      # never some of them quietly
+            raise HTTPException(400, "한 번에 500통까지만 됩니다.")
+        ids.sort()
     with _db() as db:
         rows = db.execute(f"SELECT id, account, folder, uid, flags, labels FROM message WHERE id IN ({','.join('?' * len(ids))})",
                           ids).fetchall() if ids else []
@@ -1093,6 +1116,9 @@ def mark(body: dict = Body(...), me: dict = Depends(allowed)) -> dict:
         try:
             ours or sync.act(accts[name], places, action, label, make=label not in known)
         except Exception as e:                  # nothing changed here either: the two stay alike
+            code = re.search(r"\[([A-Z-]+)\]", str(e))        # the server's code only: its text could quote mail
+            logging.getLogger("uvicorn.error").warning("mark %s: %s errno=%s code=%s uids=%d", action, type(e).__name__,
+                                                       getattr(e, "errno", None), code and code[1], sum(map(len, places.values())))
             raise HTTPException(502, f"메일 서버에서 바꾸지 못했습니다 ({type(e).__name__}).") from None
         with _db() as db:
             for mid, _a, folder, _u, flags, labels in mine:

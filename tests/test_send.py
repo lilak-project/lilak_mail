@@ -215,6 +215,23 @@ def test_an_address_of_our_own_keeps_its_sent_copy_here():
         (TMP / "accounts.json").write_text(json.dumps(ACCTS))
 
 
+def test_no_copy_is_put_in_a_box_the_mail_is_written_to():
+    put = []
+    real = main.send.deliver, main.send.keep_copy
+    main.send.deliver = lambda *a: None
+    main.send.keep_copy = lambda box, raw: put.append(box["user"])
+    try:
+        for to, copies in ((ME.upper(), 0), ("park@ex.test", 1)):
+            put.clear()
+            got = API.post("/api/send", json={"from": WORK, "to": to, "subject": "s", "text": "t"}, headers=ADMIN)
+            assert got.status_code == 202, got.text
+            assert state(got.json()["id"])["state"] == "sent"
+            time.sleep(0.3)
+            assert len(put) == copies, (to, put)
+    finally:
+        main.send.deliver, main.send.keep_copy = real
+
+
 def test_formatted_text_goes_both_ways_and_an_agent_is_held_back():
     dirty = '<b>굵게</b><img src=https://x.test/a.png><script>x()</script><font size="5" onclick="x()">큰</font><a href="javascript:x()">l</a>'
     assert main.mailparse.outgoing(dirty) == '<b>굵게</b><font size="5">큰</font>l'

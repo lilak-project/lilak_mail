@@ -105,6 +105,8 @@ def test_a_star_is_gmails_star():
     assert not t["star"]
     at = {"account": t["account"], "thread": t["thread"]}
     assert API.post("/api/mark", json={"thread": at, "action": "star"}, headers=ADMIN).json() == {"done": 1}
+    assert API.post("/api/mark", json={"threads": [at, "x"], "action": "star"}, headers=ADMIN).json() == {"done": 1}
+    assert API.get("/api/badge", headers=ADMIN).json()["count"] == sum(1 for t in API.get("/api/threads", headers=ADMIN).json()["threads"] if t["unread"])
     assert "\\Flagged" in server(4).flags and box("all")["mail 4"]["star"]
     fetch()
     assert box("all")["mail 4"]["star"]

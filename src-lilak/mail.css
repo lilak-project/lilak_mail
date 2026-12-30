@@ -2,9 +2,8 @@
 .ml-accts { display: flex; flex-direction: column; gap: 8px; }
 .ml-set-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .ml-row { cursor: pointer; }
-.ml-row:hover { background: var(--rk-hover); }
-.ml-row.on { background: var(--rk-hover); box-shadow: inset 4px 0 0 var(--rk-ink); }
-.ml-row.unread .rl-c { color: var(--rk-ink); }
+.ml-bulk { display: contents; }
+.ml-row.unread .rl-c { color: var(--rk-ink); font-weight: 700; }   /* not read yet: bold */
 .ml-row .rl-c { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ml-count, .ml-snip, .ml-clip { font-style: normal; font-weight: 400; color: var(--rk-mute); }
 /* an open mail takes the whole pane: no card inside it, lines only, the page itself fills what is left */
@@ -66,7 +65,7 @@
 .ml-top .ml-top-acts { flex: none; display: flex; align-items: stretch; border-left: 1px solid var(--ml-bar-l); }
 .ml-top .ml-top-acts > .rl-btn { height: auto; min-height: 0; margin: 0; border: 0; border-radius: 0; box-shadow: none; }
 .ml-top .ml-top-acts > .rl-btn:not(.rl-to) { border-left: 1px solid var(--ml-bar-l); padding: 0 8px; }
-.ml-top .ml-top-acts > .rl-to { width: 27px; border-right: 1px solid var(--ml-bar-l); background: none; color: var(--ml-bar-t); transform: none; }
+.ml-top .ml-top-acts > .rl-to { width: 45px; border-right: 1px solid var(--ml-bar-l); background: none; color: var(--ml-bar-t); transform: none; }
 .ml-top .ml-top-acts > .rl-to > svg { opacity: 1; }
 .ml-top .ml-top-acts > .rl-to.rl-danger { background: color-mix(in srgb, var(--rk-danger) 16%, var(--rk-panel)); color: var(--rk-danger); }
 .ml-top .ml-top-acts > .rl-to:last-child { border-right: 0; }
@@ -113,10 +112,13 @@
 .ml-write .rl-rec { border-bottom: 1px solid var(--rk-line); }
 /* address and subject: the whole cell is the box, as the body below is — no frame of its own */
 .ml-write .rl-fv.ml-full { padding: 0; align-items: stretch; flex-wrap: nowrap; }
-.ml-write .ml-fill { flex: 1 1 12ch; min-width: 12ch; min-height: 34px; box-sizing: border-box; padding: 0 12px; border: 0; border-radius: 0; outline: 0; box-shadow: none; background: none; color: var(--rk-ink); font: inherit; }
+.ml-write .ml-fill { flex: 1 1 12ch; min-width: 12ch; min-height: 26px; box-sizing: border-box; padding: 0 12px; border: 0; border-radius: 0; outline: 0; box-shadow: none; background: none; color: var(--rk-ink); font: inherit; }
 .ml-people { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding-left: 12px; cursor: text; }
 .ml-people .ml-fill { padding: 0 8px 0 0; }
-.ml-write .rl-fv:not(.ml-full) { padding-block: 3px; }    /* the dropdown's row: as high as the others */
+.ml-write .rl-fv:not(.ml-full) { padding-block: 0; }    /* the dropdown's row: as high as the others */
+.ml-write .ml-from, .ml-write .ml-from * { min-height: 0; }
+.ml-write .ml-from input, .ml-write .ml-from button { height: 24px; }
+.ml-write .ml-chip { height: 22px; }
 .ml-chip { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; height: 26px; padding: 0 2px 0 10px; border: 1px solid var(--rk-edge); border-radius: 13px; background: var(--rk-panel); color: var(--rk-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: default; }
 .ml-chip.bad { border-color: var(--rk-danger); color: var(--rk-danger); }
 .ml-from { min-width: min(280px, 100%); }
@@ -126,6 +128,46 @@
 .ml-w-sent { overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ml-acts-top { padding: 0 12px 8px; border-bottom: 0; flex-wrap: wrap; align-items: center; }
 .ml-tag { display: inline-flex; align-items: center; vertical-align: middle; margin-right: 3px; padding: 0 5px; border: 1px solid var(--rk-line, currentColor); font-size: var(--rk-fs-sub); font-weight: 400; line-height: 1.5; }
+
+/* a recipient row folded to one line by its name (FoldLabel); typing in it opens it */
+.ml-foldl { cursor: pointer; }
+.ml-shut + .rl-fv:not(:focus-within) { flex-wrap: nowrap; overflow: hidden; }
+.ml-shut + .rl-fv:not(:focus-within) > * { flex: none; white-space: nowrap; }
+.ml-shut + .rl-fv:not(:focus-within) > .ml-people { flex: 1; flex-wrap: nowrap; overflow: hidden; }
+.ml-shut + .rl-fv:not(:focus-within) > .ml-people > * { flex: none; }
+.ml-clip { margin-left: 1px; vertical-align: super; font-style: normal; line-height: 0; }
+.ml-trail:not(.open) .ml-clip { display: none; }   /* the clip is told only in the opened list */
+/* attached files: tinted chips; with the details shown they stand there, not under the mail */
+.ml-files .rl-btn.ml-file, .ml-w-file { border: 1px solid color-mix(in srgb, var(--rk-cite-t) 35%, transparent); background: var(--rk-cite); color: var(--rk-cite-t); }
+.ml-file .rl-hint, .ml-w-file .rl-hint { color: inherit; opacity: .7; }
+.ml-thread:not(.ml-bare) .ml-msg-body > .ml-files, .ml-write:not(.ml-bare) .ml-w-files { display: none; }
+.ml-msg-body > .ml-fold { flex: none; }   /* a tall mail must not squeeze the details */
+.ml-thread .rl-rec, .ml-write .rl-rec { grid-template-columns: 100px minmax(0, 1fr); }
+.ml-thread .rl-rec > .rl-fl, .ml-write .rl-rec > .rl-fl { gap: 5px; padding: 2px 4px 2px 8px; white-space: nowrap; }
+/* a name that folds its row: coloured as something to press */
+.ml-thread .rl-fl.ml-foldl, .ml-write .rl-fl.ml-foldl { background: var(--rk-cite); color: var(--rk-cite-t); }
+.ml-thread .rl-fl.ml-foldl:hover, .ml-write .rl-fl.ml-foldl:hover { text-decoration: underline; }
+.ml-people[data-more] > :not(.ml-chip, .ml-auth) { order: 1; }   /* the box to type in comes after "+n" */
+[data-more]::after { content: attr(data-more); flex: none; padding: 0 7px; border-radius: 11px; background: var(--rk-cite); color: var(--rk-cite-t); line-height: 22px; cursor: pointer; }
+.ml-thread .rl-rec > .rl-fv, .ml-write .rl-rec > .rl-fv { box-sizing: border-box; min-height: 31px; }   /* every row one height, chips or words */
+.ml-thread .rl-rec > .rl-fv:not(.ml-full) { padding-block: 2px; }
+/* the text keeps a readable height under long details: the column scrolls instead of squeezing it */
+.ml-w-col > .ml-msg, .ml-w-col .ml-msg-body { flex: 1 0 auto; min-height: auto; }
+.ml-msg-body > .ml-frame, .ml-msg-body > .ml-text { min-height: 360px; }
+.ml-w-col > .ml-w-text:not(.folded) { flex: 1 0 auto; min-height: 320px; }
+/* files dragged over the body being written */
+.ml-over .ml-rich { outline: 3px dashed var(--rk-brand, var(--rk-edge)); outline-offset: -5px; background: var(--rk-gut); }
+.ml-open { padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; text-decoration: underline; }
+/* an attached file shown over the page */
+.ml-view { position: fixed; inset: 0; z-index: 90; display: flex; flex-direction: column; background: var(--rk-panel); color: var(--rk-ink); font-family: var(--rk-sans); }
+.ml-view-bar { display: flex; align-items: center; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--rk-line); }
+.ml-view-bar > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ml-view-body { flex: 1; min-height: 0; margin: 0; border: 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+pre.ml-view-body { padding: 12px; }
+div.ml-view-body { display: flex; }
+.ml-view-body img { margin: auto; max-width: 100%; max-height: 100%; }
+/* info: a wider cell (the trail under it with it) */
+.ml-mark, .ml-trail, .ml-trail > div, .ml-step > b { width: 44px; }
 
 /* read / unread, in the number cell: a closed envelope is still to read */
 /* the list's first column: star, read or not, one person or several, how long the talk, how many files */
@@ -166,6 +208,7 @@
 .ml-q[open] { color: var(--rk-dim); }
 /* answering (reply, reply all, forward): pale blue cells, as the bin's is pale red */
 .ml-top .ml-top-acts > .rl-to.ml-answer { background: color-mix(in srgb, var(--rk-cite-t) 16%, var(--rk-panel)); color: var(--rk-cite-t); }
+.ml-top .ml-top-acts > .rl-to.ml-group { width: 60px; gap: 2px; }
 .ml-top .ml-top-acts > .rl-to.ml-answer:hover:not(:disabled) { background: color-mix(in srgb, var(--rk-cite-t) 28%, var(--rk-panel)); }
 
 /* who an address is: known by name, or a button to register it in authors */
@@ -189,3 +232,16 @@ button.rl-auth { font: inherit; font-size: var(--rk-fs-sub); }
 .ml-rich.folded { flex: 0 1 auto; min-height: 120px; }
 .ml-quote { align-self: flex-start; margin: 4px 12px 10px; padding: 0 9px; border: 1px solid var(--rk-line); border-radius: 3px; background: var(--rk-panel); color: var(--rk-dim); font-weight: 700; line-height: 14px; cursor: pointer; }
 .ml-sig { width: 100%; max-width: 480px; height: auto; resize: vertical; font-family: var(--rk-sans); line-height: 1.5; }
+/* what went wrong, on its own ground: the pane's head is dark in places */
+.ml-err { flex: none; width: 100%; padding: 5px 10px; text-align: left; border: 0; border-bottom: 1px solid var(--rk-danger); border-radius: 0; background: var(--rk-danger-bg); color: var(--rk-danger); font: inherit; font-size: var(--rk-fs-sub); cursor: pointer; }
+/* the info mark: the yellow of the "notice" tag, in both themes; filled icon while the details show */
+.ml-top > .ml-mark { background: #fcda83; color: #000; }
+.ml-top > .ml-mark:hover { background: #f5cd63; color: #000; }
+/* the head's icons at the size of the tab row's, as the editor rows' (rack.css .rl-acts); a group's caret stays small */
+.ml-top > .ml-mark > svg, .ml-top .ml-top-acts > .rl-to > svg:first-child { width: 20px; height: 20px; }
+/* a narrow pane: the buttons give some width back, or the subject is cut to nothing */
+.ml-top { container-type: inline-size; }
+@container (max-width: 420px) {
+  .ml-top .ml-top-acts > .rl-to { width: 36px; }
+  .ml-top .ml-top-acts > .rl-to.ml-group { width: 48px; }
+}

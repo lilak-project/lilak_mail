@@ -20,7 +20,8 @@
     "single_project": true,
     "set_whole": true,
     "import_export": false,
-    "links": true
+    "links": true,
+    "badge": true
   },
   "icon": "mailbox",
   "color": "#1e3a5f",
